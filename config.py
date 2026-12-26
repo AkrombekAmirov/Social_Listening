@@ -49,10 +49,13 @@ class Settings:
         default_factory=lambda: _clean_env("TELEGRAM_SESSION_NAME", str(BASE_DIR / "social_listening_tg"))
     )
 
-    # Local AI (Ollama) - tuned for 4 GB VRAM GPUs
+    # Local AI (Ollama) - tuned for 4 GB VRAM GPUs (RTX 3050 Ti)
     ollama_base_url: str = field(default_factory=lambda: _clean_env("OLLAMA_BASE_URL", "http://127.0.0.1:11434"))
     ollama_model: str = field(default_factory=lambda: _clean_env("OLLAMA_MODEL", "qwen2.5:3b"))
     ollama_timeout: int = field(default_factory=lambda: _clean_int_env("OLLAMA_TIMEOUT", 45))
+    ollama_retries: int = field(default_factory=lambda: _clean_int_env("OLLAMA_RETRIES", 2))
+    prompt_version: str = field(default_factory=lambda: _clean_env("PROMPT_VERSION", "sentiment_v1"))
+    max_comment_chars: int = field(default_factory=lambda: _clean_int_env("MAX_COMMENT_CHARS", 800))
 
     # Database
     db_path: str = field(

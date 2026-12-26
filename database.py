@@ -87,9 +87,24 @@ def get_connection(db_path: Optional[str] = None) -> Iterator[sqlite3.Connection
         conn.close()
 
 
+MIGRATION_COLUMNS = {
+    "evidence_quote": "TEXT",
+    "confidence": "REAL",
+    "model_name": "TEXT",
+    "prompt_version": "TEXT",
+    "latency_ms": "REAL",
+}
+
+
 def init_db(db_path: Optional[str] = None) -> None:
     with get_connection(db_path) as conn:
         conn.executescript(SCHEMA_SQL)
+        existing_cols = {
+            row["name"] for row in conn.execute("PRAGMA table_info(comments)").fetchall()
+        }
+        for col_name, col_type in MIGRATION_COLUMNS.items():
+            if col_name not in existing_cols:
+                conn.execute(f"ALTER TABLE comments ADD COLUMN {col_name} {col_type}")
 
 
 def upsert_source(
@@ -223,6 +238,11 @@ def update_comment_analysis(
     region: Optional[str],
     summary_uz: str,
     analysis_source: str = "ollama",
+    evidence_quote: Optional[str] = None,
+    confidence: Optional[float] = None,
+    model_name: Optional[str] = None,
+    prompt_version: Optional[str] = None,
+    latency_ms: Optional[float] = None,
     db_path: Optional[str] = None,
 ) -> None:
     with get_connection(db_path) as conn:
@@ -234,6 +254,11 @@ def update_comment_analysis(
                 category = ?,
                 region = ?,
                 summary_uz = ?,
+                evidence_quote = ?,
+                confidence = ?,
+                model_name = ?,
+                prompt_version = ?,
+                latency_ms = ?,
                 is_analyzed = 1,
                 analyzed_at = ?,
                 analysis_source = ?
@@ -245,6 +270,11 @@ def update_comment_analysis(
                 category,
                 region,
                 summary_uz,
+                evidence_quote,
+                confidence,
+                model_name,
+                prompt_version,
+                latency_ms,
                 _utc_now_iso(),
                 analysis_source,
                 comment_id,
@@ -383,6 +413,11 @@ def query_comments(
                 c.category,
                 c.region,
                 c.summary_uz,
+                c.evidence_quote,
+                c.confidence,
+                c.model_name,
+                c.prompt_version,
+                c.latency_ms,
                 c.is_analyzed,
                 c.analyzed_at,
                 c.analysis_source,

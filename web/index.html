@@ -293,18 +293,31 @@
             <div class="flex flex-wrap items-center gap-2" id="modalBadges"></div>
 
             <div class="rounded-xl bg-blue-50 border border-blue-100 p-3.5">
-              <div class="text-[11px] font-bold uppercase tracking-wider text-blue-700 mb-1">
-                AI Xulosa (O'zbekcha)
+              <div class="flex items-center justify-between gap-2 mb-1">
+                <div class="text-[11px] font-bold uppercase tracking-wider text-blue-700">
+                  AI Xulosa (O'zbekcha)
+                </div>
+                <span id="modalConfidenceBadge" class="inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold bg-blue-100 text-blue-800">
+                  Ishonchlilik: —
+                </span>
               </div>
               <p id="modalSummary" class="text-sm font-medium text-slate-900 leading-relaxed"></p>
             </div>
 
-            <div>
-              <div class="flex items-center justify-between text-xs text-slate-500 mb-1.5">
-                <span class="font-semibold text-slate-700" id="modalAuthor"></span>
-                <span id="modalAnalysisSource" class="text-[11px] px-2 py-0.5 rounded bg-slate-100 text-slate-600"></span>
+            <!-- Grounding Evidence Quote -->
+            <div class="rounded-xl bg-amber-50/70 border-l-4 border-amber-400 border-y border-r border-amber-200/70 p-3">
+              <div class="text-[11px] font-bold uppercase tracking-wider text-amber-800 mb-1">
+                Asl izohdan dalil (Grounding iqtibos)
               </div>
-              <div class="rounded-xl bg-slate-50 border border-slate-200 p-3.5 text-sm text-slate-800 leading-relaxed max-h-56 overflow-y-auto whitespace-pre-wrap" id="modalCommentText"></div>
+              <blockquote id="modalEvidenceQuote" class="text-xs italic text-slate-800 leading-relaxed"></blockquote>
+            </div>
+
+            <div>
+              <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 mb-1.5">
+                <span class="font-semibold text-slate-700" id="modalAuthor"></span>
+                <span id="modalModelPromptBadge" class="text-[11px] font-mono px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200"></span>
+              </div>
+              <div class="rounded-xl bg-slate-50 border border-slate-200 p-3.5 text-sm text-slate-800 leading-relaxed max-h-44 overflow-y-auto whitespace-pre-wrap" id="modalCommentText"></div>
             </div>
           </div>
 
@@ -598,8 +611,26 @@
       document.getElementById("modalSummary").textContent = item.summary_uz || "AI tahlili mavjud emas.";
       document.getElementById("modalAuthor").textContent = `Muallif: ${item.author}`;
       document.getElementById("modalCommentText").textContent = item.text;
-      document.getElementById("modalAnalysisSource").textContent =
-        item.analysis_source === "ollama" ? "AI: Ollama" : "AI: Zaxira tahlil";
+
+      // Grounding UI: evidence_quote, confidence %, model / prompt_version badge
+      const quoteEl = document.getElementById("modalEvidenceQuote");
+      quoteEl.textContent = item.evidence_quote ? `"${item.evidence_quote}"` : "Iqtibos ajratilmagan.";
+
+      const confBadge = document.getElementById("modalConfidenceBadge");
+      if (typeof item.confidence === "number" && !Number.isNaN(item.confidence)) {
+        const pct = Math.round(item.confidence * 100);
+        confBadge.textContent = `Ishonchlilik: ${pct}%`;
+        confBadge.className = pct >= 80
+          ? "inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold bg-emerald-100 text-emerald-800"
+          : "inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold bg-amber-100 text-amber-800";
+      } else {
+        confBadge.textContent = "Ishonchlilik: —";
+        confBadge.className = "inline-flex items-center px-2 py-0.5 rounded-full text-[11px] font-bold bg-slate-100 text-slate-700";
+      }
+
+      const modelLabel = item.model_name || (item.analysis_source === "ollama" ? "qwen2.5:3b" : "fallback-rules");
+      const promptLabel = item.prompt_version || "sentiment_v1";
+      document.getElementById("modalModelPromptBadge").textContent = `${modelLabel} • ${promptLabel}`;
 
       const catLabel = CATEGORY_LABELS[item.category] || item.category || "Boshqa";
       const regionBadge = item.region

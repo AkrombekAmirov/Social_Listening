@@ -1,0 +1,134 @@
+[
+  {
+    "id": "eval_01",
+    "language": "uz_latn",
+    "text": "Farg'ona viloyati 14-maktabda direktor o'qituvchilardan majburiy pul yig'yapti, dars soati olish uchun pora so'rashyapti! Zudlik bilan tekshiruv yuboringlar!",
+    "expected": {
+      "sentiment": "negative",
+      "urgency": "high",
+      "category": "korrupsiya",
+      "region": "Farg'ona"
+    }
+  },
+  {
+    "id": "eval_02",
+    "language": "uz_latn",
+    "text": "Qashqadaryo viloyati Chiroqchi tumanidagi maktabimizda qishda isitish tizimi umuman ishlamayapti, bolalar kurtkada o'tirishibdi. Zudlik bilan chora ko'ringlar!",
+    "expected": {
+      "sentiment": "negative",
+      "urgency": "high",
+      "category": "infratuzilma",
+      "region": "Qashqadaryo"
+    }
+  },
+  {
+    "id": "eval_03",
+    "language": "uz_latn",
+    "text": "Toshkent shahrida 7-sinf matematika va informatika darsliklari haliyam yetishmayapti, yangi darsliklarda imlo xatolari ham ko'p.",
+    "expected": {
+      "sentiment": "negative",
+      "urgency": "medium",
+      "category": "darsliklar",
+      "region": "Toshkent"
+    }
+  },
+  {
+    "id": "eval_04",
+    "language": "uz_latn",
+    "text": "Samarqandda boshlang'ich sinf o'qituvchilarining oylik maoshi va ustama pullari 2 oydan beri kechikmoqda.",
+    "expected": {
+      "sentiment": "negative",
+      "urgency": "medium",
+      "category": "o'qituvchilar_maoshi",
+      "region": "Samarqand"
+    }
+  },
+  {
+    "id": "eval_05",
+    "language": "uz_latn",
+    "text": "eMaktab platformasi har kuni kechqurun qotib qolyapti, baho qo'yish va davomat kiritishning iloji yo'q. Andijon viloyati maktablarida internet tezligi juda past.",
+    "expected": {
+      "sentiment": "negative",
+      "urgency": "medium",
+      "category": "it_tizimlar",
+      "region": "Andijon"
+    }
+  },
+  {
+    "id": "eval_06",
+    "language": "ru",
+    "text": "В Ташкенте сайт подачи документов в вузы my.uzbmb.uz завис в последний день регистрации! Срочно продлите дедлайн, тысячи абитуриентов не могут загрузить документы!",
+    "expected": {
+      "sentiment": "negative",
+      "urgency": "high",
+      "category": "qabul_va_imtihon",
+      "region": "Toshkent"
+    }
+  },
+  {
+    "id": "eval_07",
+    "language": "uz_latn",
+    "text": "Surxondaryo viloyati Boysun tumanida yangi zamonaviy maktab binosi va sport zali qurib bitkazildi. Vazirlik va mutasaddilarga katta rahmat!",
+    "expected": {
+      "sentiment": "positive",
+      "urgency": "low",
+      "category": "infratuzilma",
+      "region": "Surxondaryo"
+    }
+  },
+  {
+    "id": "eval_08",
+    "language": "uz_latn",
+    "text": "Namangan viloyatida xalqaro sertifikat olgan ingliz tili o'qituvchilariga 50 foiz ustama o'z vaqtida to'lanyapti. Bu yosh ustozlar uchun juda yaxshi motivatsiya bo'ldi!",
+    "expected": {
+      "sentiment": "positive",
+      "urgency": "low",
+      "category": "o'qituvchilar_maoshi",
+      "region": "Namangan"
+    }
+  },
+  {
+    "id": "eval_09",
+    "language": "uz_latn",
+    "text": "Buxoro davlat universitetiga sirtqi ta'lim bo'yicha kvotalar va kontrakt narxlari qachon e'lon qilinadi? Rasmiy ma'lumot bersangiz.",
+    "expected": {
+      "sentiment": "neutral",
+      "urgency": "low",
+      "category": "qabul_va_imtihon",
+      "region": "Buxoro"
+    }
+  },
+  {
+    "id": "eval_10",
+    "language": "uz_cyrl",
+    "text": "Хоразм вилоятида рус тили ва физика дарсликлари етишмайди, ота-оналар бозордан қиммат нархда сотиб олишга мажбур бўляпти.",
+    "expected": {
+      "sentiment": "negative",
+      "urgency": "medium",
+      "category": "darsliklar",
+      "region": "Xorazm"
+    }
+  },
+  {
+    "id": "eval_11",
+    "language": "uz_latn",
+    "text": "Jizzaxda maktab kutubxonalarining elektron bazaga o'tkazilishi va onlayn olimpiada tizimi juda qulay bo'ldi. Raqamlashtirish ishlari yaxshi ketyapti.",
+    "expected": {
+      "sentiment": "positive",
+      "urgency": "low",
+      "category": "it_tizimlar",
+      "region": "Jizzax"
+    }
+  },
+  {
+    "id": "eval_12",
+    "language": "uz_latn",
+    "text": "Qoraqalpog'iston Respublikasida yangi o'quv yili uchun maktab formasi talablari o'zgaradimi yoki avvalgidek qoladimi?",
+    "expected": {
+      "sentiment": "neutral",
+      "urgency": "low",
+      "category": "boshqa",
+      "region": "Qoraqalpog'iston"
+    }
+  }
+]

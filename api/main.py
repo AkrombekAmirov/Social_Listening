@@ -17,9 +17,11 @@ from analyzer.ollama_client import analyze_pending_comments, check_ollama_status
 from collectors.news_collector import collect_news
 from collectors.telegram_collector import collect_telegram
 from collectors.youtube_collector import collect_youtube
+from config import settings
 from database import get_stats, init_db, query_comments
+from utils.logger import get_logger, log_event
 
-logger = logging.getLogger(__name__)
+logger = get_logger("social_listening.api")
 
 BASE_DIR = Path(__file__).resolve().parent.parent
 WEB_DIR = BASE_DIR / "web"
@@ -60,6 +62,15 @@ class ScanRequest(BaseModel):
 @app.on_event("startup")
 def _on_startup() -> None:
     init_db()
+    ollama = check_ollama_status()
+    log_event(
+        logger,
+        "API startup complete",
+        ollama_status=ollama.get("status"),
+        active_model=settings.ollama_model,
+        prompt_version=settings.prompt_version,
+        gpu_processor=ollama.get("gpu_processor"),
+    )
 
 
 def _run_scan_job(platforms: List[str], analyze_limit: int) -> None:
@@ -78,6 +89,7 @@ def _run_scan_job(platforms: List[str], analyze_limit: int) -> None:
 
         results["analysis"] = analyze_pending_comments(limit=analyze_limit)
         scan_state["last_result"] = results
+        log_event(logger, "Background scan completed", platforms=platforms, analysis=results["analysis"])
     except Exception as exc:
         logger.exception("Background scan failed")
         scan_state["error"] = str(exc)
@@ -94,11 +106,25 @@ def serve_dashboard() -> FileResponse:
 
 @app.get("/api/health")
 def api_health() -> Dict[str, Any]:
-    return {
+    ollama = check_ollama_status()
+    payload = {
         "status": "ok",
-        "ollama": check_ollama_status(),
+        "ollama_status": ollama.get("status", "offline"),
+        "active_model": settings.ollama_model,
+        "prompt_version": settings.prompt_version,
+        "gpu_processor": ollama.get("gpu_processor", "unavailable"),
+        "ollama": ollama,
         "scan": scan_state,
     }
+    log_event(
+        logger,
+        "Health check served",
+        ollama_status=payload["ollama_status"],
+        active_model=payload["active_model"],
+        prompt_version=payload["prompt_version"],
+        gpu_processor=payload["gpu_processor"],
+    )
+    return payload
 
 
 @app.get("/api/stats")

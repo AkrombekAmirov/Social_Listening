@@ -1,46 +1,35 @@
-"""Local Ollama AI analyzer optimized for 4 GB VRAM with resilient rule-based fallback."""
+"""Local Ollama AI analyzer (4 GB VRAM GPU-first) with Pydantic v2 structured outputs, modular prompts, retry/backoff, and resilient fallback."""
 
 from __future__ import annotations
 
 import json
-import logging
+import os
 import re
+import shutil
+import subprocess
+import time
+from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 import httpx
+from pydantic import ValidationError
 
-from config import settings
+from analyzer.schemas import CommentAnalysis
+from config import BASE_DIR, settings
 from database import get_unanalyzed_comments, init_db, update_comment_analysis
+from utils.logger import get_logger, log_event
 
-logger = logging.getLogger(__name__)
+logger = get_logger("social_listening.analyzer")
 
-VALID_SENTIMENTS = {"negative", "neutral", "positive"}
-VALID_URGENCIES = {"high", "medium", "low"}
-VALID_CATEGORIES = {
-    "darsliklar",
-    "o'qituvchilar_maoshi",
-    "infratuzilma",
-    "korrupsiya",
-    "it_tizimlar",
-    "qabul_va_imtihon",
-    "boshqa",
+PROMPTS_DIR = BASE_DIR / "analyzer" / "prompts"
+
+# Mandatory 4 GB VRAM GPU-first options (NVIDIA RTX 3050 Ti Laptop)
+OLLAMA_GPU_OPTIONS: Dict[str, Any] = {
+    "num_gpu": 99,
+    "num_ctx": 2048,
+    "num_batch": 256,
+    "temperature": 0.1,
 }
-
-SYSTEM_PROMPT = """Sen O'zbekiston Respublikasi Ta'lim va ilm-fan vazirligi uchun ijtimoiy tarmoq izohlarini tahlil qiluvchi AI tahlilchisan.
-Foydalanuvchi izohini (o'zbek lotin, o'zbek kirill yoki rus tilida bo'lishi mumkin) tahlil qilib, FAQAT quyidagi JSON formatida javob qaytar:
-
-{
-  "sentiment": "negative" | "neutral" | "positive",
-  "urgency": "high" | "medium" | "low",
-  "category": "darsliklar" | "o'qituvchilar_maoshi" | "infratuzilma" | "korrupsiya" | "it_tizimlar" | "qabul_va_imtihon" | "boshqa",
-  "region": "Hudud nomi (masalan: Toshkent, Farg'ona, Samarqand) yoki null",
-  "summary_uz": "Muammoning yoki fikrning mohiyati 1 ta qisqa o'zbekcha jumlada"
-}
-
-Qoidalar:
-- Korrupsiya, pora, majburiy pul yig'ish, favqulodda holat (isitish yo'qligi, xavf) yoki ommaviy e'tiroz bo'lsa urgency = "high" bo'lsin.
-- Agar izohda viloyat/shahar nomi aniq yozilmagan bo'lsa, region = null bo'lsin.
-- Hech qanday qo'shimcha matn yozma, faqat toza JSON qaytar."""
 
 # Region normalization map (Uzbek Latin, Cyrillic, Russian)
 REGION_PATTERNS: List[Tuple[str, Tuple[str, ...]]] = [
@@ -60,9 +49,81 @@ REGION_PATTERNS: List[Tuple[str, Tuple[str, ...]]] = [
 ]
 
 
+def load_system_prompt(prompt_version: Optional[str] = None) -> Tuple[str, str]:
+    """Load modular prompt text from analyzer/prompts/<version>.txt."""
+    version = (prompt_version or settings.prompt_version or "sentiment_v1").strip()
+    prompt_path = PROMPTS_DIR / f"{version}.txt"
+    if not prompt_path.exists():
+        raise FileNotFoundError(f"Prompt file not found: {prompt_path}")
+    return prompt_path.read_text(encoding="utf-8").strip(), version
+
+
+def _find_ollama_binary() -> Optional[str]:
+    found = shutil.which("ollama")
+    if found:
+        return found
+    candidates = [
+        Path(os.environ.get("LOCALAPPDATA", "")) / "Programs" / "Ollama" / "ollama.exe",
+        Path("C:/Program Files/Ollama/ollama.exe"),
+    ]
+    for path in candidates:
+        if path.exists():
+            return str(path)
+    return None
+
+
+def get_ollama_gpu_processor() -> str:
+    """Inspect active Ollama GPU offload ratio via /api/ps and safely fallback to `ollama ps` CLI."""
+    # 1. Try HTTP /api/ps first (fastest, no subprocess overhead)
+    try:
+        url = f"{settings.ollama_base_url.rstrip('/')}/api/ps"
+        with httpx.Client(timeout=2.0) as client:
+            resp = client.get(url)
+            if resp.status_code == 200:
+                models = resp.json().get("models", [])
+                if models:
+                    m = models[0]
+                    size = m.get("size") or 0
+                    size_vram = m.get("size_vram") or 0
+                    if size > 0:
+                        gpu_pct = int(round((size_vram / size) * 100))
+                        if gpu_pct >= 99:
+                            return "100% GPU"
+                        if gpu_pct <= 0:
+                            return "100% CPU"
+                        return f"{gpu_pct}% GPU / {100 - gpu_pct}% CPU"
+                    return "loaded"
+    except Exception:
+        pass
+
+    # 2. Safely parse `ollama ps` CLI output
+    ollama_bin = _find_ollama_binary()
+    if not ollama_bin:
+        return "unavailable"
+    try:
+        proc = subprocess.run(
+            [ollama_bin, "ps"],
+            capture_output=True,
+            text=True,
+            timeout=3,
+            check=False,
+        )
+        lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
+        if len(lines) >= 2:
+            # Columns: NAME  ID  SIZE  PROCESSOR  CONTEXT  RUNNER  UNTIL
+            m = re.search(r"(\d+%\s*(?:GPU|CPU)(?:/\d+%\s*(?:GPU|CPU))?)", lines[1], flags=re.IGNORECASE)
+            if m:
+                return m.group(1)
+            return "loaded"
+        return "idle (no model loaded)"
+    except Exception:
+        return "unavailable"
+
+
 def check_ollama_status() -> Dict[str, Any]:
-    """Check if local Ollama server is running and whether the configured model is pulled."""
+    """Check if local Ollama server is running, model is pulled, and report GPU processor state."""
     url = f"{settings.ollama_base_url.rstrip('/')}/api/tags"
+    gpu_processor = get_ollama_gpu_processor()
     try:
         with httpx.Client(timeout=3.0) as client:
             resp = client.get(url)
@@ -75,21 +136,35 @@ def check_ollama_status() -> Dict[str, Any]:
             )
             return {
                 "available": True,
+                "status": "ready" if has_model else "model_missing",
                 "base_url": settings.ollama_base_url,
                 "configured_model": settings.ollama_model,
                 "model_ready": has_model,
                 "installed_models": models,
+                "gpu_processor": gpu_processor,
+                "prompt_version": settings.prompt_version,
                 "error": None if has_model else f"Model '{settings.ollama_model}' topilmadi. `ollama pull {settings.ollama_model}` bajaring.",
             }
     except Exception as exc:
         return {
             "available": False,
+            "status": "offline",
             "base_url": settings.ollama_base_url,
             "configured_model": settings.ollama_model,
             "model_ready": False,
             "installed_models": [],
+            "gpu_processor": gpu_processor,
+            "prompt_version": settings.prompt_version,
             "error": str(exc),
         }
+
+
+def _truncate_comment(text: str) -> str:
+    cleaned = (text or "").strip()
+    max_len = settings.max_comment_chars
+    if len(cleaned) <= max_len:
+        return cleaned
+    return cleaned[:max_len].rstrip()
 
 
 def _extract_json_block(raw_text: str) -> Dict[str, Any]:
@@ -115,101 +190,60 @@ def _detect_region(text: str) -> Optional[str]:
     return None
 
 
-def _normalize_result(data: Dict[str, Any], original_text: str) -> Dict[str, Any]:
-    sentiment = str(data.get("sentiment", "neutral")).strip().lower()
-    if sentiment not in VALID_SENTIMENTS:
-        sentiment = "neutral"
-
-    urgency = str(data.get("urgency", "low")).strip().lower()
-    if urgency not in VALID_URGENCIES:
-        urgency = "low"
-
-    category = str(data.get("category", "boshqa")).strip().lower()
-    if category not in VALID_CATEGORIES:
-        category = "boshqa"
-
-    region_raw = data.get("region")
-    region: Optional[str]
-    if region_raw is None or str(region_raw).strip().lower() in ("", "null", "none", "noma'lum", "yo'q"):
-        region = _detect_region(original_text)
-    else:
-        region = _detect_region(str(region_raw)) or str(region_raw).strip()
-
-    summary_uz = str(data.get("summary_uz") or "").strip()
-    if not summary_uz:
-        summary_uz = original_text[:110].strip() + ("..." if len(original_text) > 110 else "")
-
-    return {
-        "sentiment": sentiment,
-        "urgency": urgency,
-        "category": category,
-        "region": region,
-        "summary_uz": summary_uz,
-    }
+def _extract_evidence_quote(text: str, keywords: Tuple[str, ...]) -> str:
+    """Extract a real verbatim grounding snippet from the comment text."""
+    sentences = [s.strip() for s in re.split(r"(?<=[.!?])\s+", text.strip()) if s.strip()]
+    for sent in sentences:
+        low = sent.lower()
+        if any(k in low for k in keywords):
+            return sent[:180].strip()
+    first = sentences[0] if sentences else text.strip()
+    return first[:180].strip() or text[:100].strip()
 
 
-def _fallback_analyze(text: str) -> Dict[str, Any]:
-    """Resilient deterministic Uzbek/Russian fallback analyzer when Ollama is offline."""
+def _fallback_analyze(text: str, prompt_version: str, latency_ms: float) -> Dict[str, Any]:
+    """Resilient deterministic Uzbek/Russian fallback analyzer validated through CommentAnalysis."""
     low = text.lower()
     region = _detect_region(text)
 
-    # Category classification
+    # Category classification & grounding keyword hints
     if any(k in low for k in ("pora", "korrup", "pul yig", "noqonuniy pul", "взятк", "корруп", "побор")):
         category = "korrupsiya"
-    elif any(k in low for k in ("darslik", "kitob", "дарслик", "учебник", "китоб")):
-        category = "darsliklar"
-    elif any(k in low for k in ("maosh", "oylik", "ustama", "зарплат", "надбавк", "маош", "ойлик")):
-        category = "o'qituvchilar_maoshi"
-    elif any(k in low for k in ("emaktab", "kundalik", "sayt", "platforma", "internet", "онлайн", "сайт", "zavis", "завис", "elektron", "raqamlashtir")):
-        category = "it_tizimlar"
+        kw_hints = ("pora", "korrup", "pul yig", "noqonuniy", "взятк", "корруп", "побор")
     elif any(k in low for k in ("qabul", "imtihon", "dtm", "uzbmb", "abituriyent", "абитуриент", "экзамен", "kvota", "kontrakt", "вуз")):
         category = "qabul_va_imtihon"
+        kw_hints = ("qabul", "imtihon", "dtm", "uzbmb", "abituriyent", "абитуриент", "экзамен", "kvota", "вуз")
+    elif any(k in low for k in ("darslik", "kitob", "дарслик", "учебник", "китоб")):
+        category = "darsliklar"
+        kw_hints = ("darslik", "kitob", "дарслик", "учебник", "китоб")
+    elif any(k in low for k in ("maosh", "oylik", "ustama", "зарплат", "надбавк", "маош", "ойлик")):
+        category = "o'qituvchilar_maoshi"
+        kw_hints = ("maosh", "oylik", "ustama", "зарплат", "надбавк", "маош", "ойлик")
+    elif any(k in low for k in ("emaktab", "kundalik", "sayt", "platforma", "internet", "онлайн", "сайт", "zavis", "завис", "elektron", "raqamlashtir")):
+        category = "it_tizimlar"
+        kw_hints = ("emaktab", "kundalik", "sayt", "platforma", "internet", "онлайн", "сайт", "завис", "elektron")
     elif any(k in low for k in ("isitish", "bino", "sinf", "deraza", "ta'mir", "quril", "sport zal", "отоплен", "здани")):
         category = "infratuzilma"
+        kw_hints = ("isitish", "bino", "sinf", "deraza", "ta'mir", "quril", "sport zal", "отоплен")
     else:
         category = "boshqa"
+        kw_hints = ()
 
-    # Sentiment classification
     pos_hits = sum(
         1
         for k in (
-            "rahmat",
-            "xursand",
-            "yaxshi",
-            "zamonaviy",
-            "qulay",
-            "motivatsiya",
-            "o'z vaqtida",
-            "спасибо",
-            "отлично",
-            "хорошо",
+            "rahmat", "xursand", "yaxshi", "zamonaviy", "qulay",
+            "motivatsiya", "o'z vaqtida", "спасибо", "отлично", "хорошо",
         )
         if k in low
     )
     neg_hits = sum(
         1
         for k in (
-            "pora",
-            "korrup",
-            "majburiy",
-            "noqonuniy",
-            "yetishmay",
-            "етишмай",
-            "kechik",
-            "ishlamay",
-            "qotib",
-            "zavis",
-            "завис",
-            "xato",
-            "singan",
-            "norozilik",
-            "qimmat",
-            "қиммат",
-            "past",
-            "muammo",
-            "проблем",
-            "срочно",
-            "zudlik",
+            "pora", "korrup", "majburiy", "noqonuniy", "yetishmay", "етишмай",
+            "kechik", "ishlamay", "qotib", "zavis", "завис", "xato", "singan",
+            "norozilik", "qimmat", "қиммат", "past", "muammo", "проблем",
+            "срочно", "zudlik", "sovuq", "холод",
         )
         if k in low
     )
@@ -221,21 +255,9 @@ def _fallback_analyze(text: str) -> Dict[str, Any]:
     else:
         sentiment = "neutral"
 
-    # Urgency classification
     high_triggers = (
-        "pora",
-        "korrup",
-        "majburiy pul",
-        "noqonuniy pul",
-        "zudlik",
-        "срочно",
-        "isitish",
-        "ommaviy",
-        "norozilik",
-        "tekshir",
-        "завис",
-        "дедлайн",
-        "взятк",
+        "pora", "korrup", "majburiy pul", "noqonuniy pul", "zudlik", "срочно",
+        "isitish", "ommaviy", "norozilik", "tekshir", "завис", "дедлайн", "взятк",
     )
     if category == "korrupsiya" or any(k in low for k in high_triggers):
         urgency = "high"
@@ -244,7 +266,6 @@ def _fallback_analyze(text: str) -> Dict[str, Any]:
     else:
         urgency = "low"
 
-    # Concise Uzbek summary
     region_prefix = f"{region}da " if region else ""
     summary_map = {
         "korrupsiya": f"{region_prefix}ta'lim muassasasida korrupsiya va noqonuniy pul yig'ish holati bo'yicha shoshilinch shikoyat.",
@@ -272,66 +293,167 @@ def _fallback_analyze(text: str) -> Dict[str, Any]:
         "boshqa": f"{region_prefix}ta'lim jarayoni bo'yicha fuqarolar murojaati.",
     }
     summary_uz = summary_map.get(category, text[:110].strip())
+    evidence_quote = _extract_evidence_quote(text, kw_hints)
+    confidence = 0.72 if (neg_hits + pos_hits) >= 2 else 0.62
 
-    return {
-        "sentiment": sentiment,
-        "urgency": urgency,
-        "category": category,
-        "region": region,
-        "summary_uz": summary_uz,
-        "analysis_source": "fallback",
-    }
+    validated = CommentAnalysis(
+        sentiment=sentiment,  # type: ignore[arg-type]
+        urgency=urgency,  # type: ignore[arg-type]
+        category=category,  # type: ignore[arg-type]
+        region=region,
+        summary_uz=summary_uz,
+        evidence_quote=evidence_quote,
+        confidence=confidence,
+    )
+    out = validated.model_dump()
+    out.update(
+        {
+            "analysis_source": "fallback",
+            "model_name": "fallback-rules",
+            "prompt_version": prompt_version,
+            "latency_ms": round(latency_ms, 2),
+        }
+    )
+    return out
 
 
-def analyze_comment(text: str, content_title: str = "", use_ollama: bool = True) -> Dict[str, Any]:
-    """Analyze a single comment with local Ollama; fallback gracefully if Ollama is unavailable."""
+def analyze_comment(
+    text: str,
+    content_title: str = "",
+    use_ollama: bool = True,
+    prompt_version: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Analyze a single comment sequentially with Ollama (retry/backoff + Pydantic v2), falling back safely."""
+    t0 = time.perf_counter()
+    truncated_text = _truncate_comment(text)
+    system_prompt, active_prompt_version = load_system_prompt(prompt_version)
+
     if not use_ollama:
-        return _fallback_analyze(text)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        result = _fallback_analyze(truncated_text, active_prompt_version, elapsed_ms)
+        log_event(
+            logger,
+            "Comment analyzed via fallback",
+            model=result["model_name"],
+            prompt_version=active_prompt_version,
+            analysis_source="fallback",
+            latency_ms=result["latency_ms"],
+            sentiment=result["sentiment"],
+            urgency=result["urgency"],
+            category=result["category"],
+            confidence=result["confidence"],
+        )
+        return result
 
-    user_content = f"Mavzu: {content_title}\nIzoh: {text}" if content_title else f"Izoh: {text}"
+    user_content = (
+        f"Mavzu: {content_title[:160]}\nIzoh: {truncated_text}"
+        if content_title
+        else f"Izoh: {truncated_text}"
+    )
     payload = {
         "model": settings.ollama_model,
         "stream": False,
         "format": "json",
-        "options": {
-            "temperature": 0.1,
-            "num_ctx": 2048,
-            "num_predict": 220,
-        },
+        "options": OLLAMA_GPU_OPTIONS,
         "messages": [
-            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "system", "content": system_prompt},
             {"role": "user", "content": user_content},
         ],
     }
 
     url = f"{settings.ollama_base_url.rstrip('/')}/api/chat"
-    try:
-        with httpx.Client(timeout=settings.ollama_timeout) as client:
-            resp = client.post(url, json=payload)
-            resp.raise_for_status()
-            body = resp.json()
-            raw_content = body.get("message", {}).get("content", "")
-            parsed = _extract_json_block(raw_content)
-            normalized = _normalize_result(parsed, text)
-            normalized["analysis_source"] = "ollama"
-            return normalized
-    except Exception as exc:
-        logger.warning("Ollama unavailable or failed (%s); using fallback analyzer.", exc)
-        return _fallback_analyze(text)
+    last_error: Optional[Exception] = None
+    max_attempts = max(1, settings.ollama_retries + 1)
+
+    for attempt in range(1, max_attempts + 1):
+        try:
+            with httpx.Client(timeout=settings.ollama_timeout) as client:
+                resp = client.post(url, json=payload)
+                resp.raise_for_status()
+                raw_content = resp.json().get("message", {}).get("content", "")
+                parsed = _extract_json_block(raw_content)
+
+                # Fill missing region/quote safely before strict Pydantic validation
+                if not parsed.get("region"):
+                    parsed["region"] = _detect_region(truncated_text)
+                if not parsed.get("evidence_quote"):
+                    parsed["evidence_quote"] = _extract_evidence_quote(truncated_text, ())
+
+                validated = CommentAnalysis.model_validate(parsed)
+                elapsed_ms = (time.perf_counter() - t0) * 1000.0
+                gpu_proc = get_ollama_gpu_processor()
+
+                out = validated.model_dump()
+                out.update(
+                    {
+                        "analysis_source": "ollama",
+                        "model_name": settings.ollama_model,
+                        "prompt_version": active_prompt_version,
+                        "latency_ms": round(elapsed_ms, 2),
+                        "gpu_processor": gpu_proc,
+                    }
+                )
+                log_event(
+                    logger,
+                    "Comment analyzed via Ollama",
+                    model=settings.ollama_model,
+                    prompt_version=active_prompt_version,
+                    analysis_source="ollama",
+                    latency_ms=out["latency_ms"],
+                    gpu_processor=gpu_proc,
+                    sentiment=out["sentiment"],
+                    urgency=out["urgency"],
+                    category=out["category"],
+                    confidence=out["confidence"],
+                )
+                return out
+        except (httpx.HTTPError, json.JSONDecodeError, ValidationError, ValueError) as exc:
+            last_error = exc
+            if attempt < max_attempts:
+                backoff = 0.5 * attempt
+                log_event(
+                    logger,
+                    "Ollama attempt failed, retrying with backoff",
+                    level="warning",
+                    attempt=attempt,
+                    backoff_sec=backoff,
+                    error=str(exc),
+                )
+                time.sleep(backoff)
+
+    elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    log_event(
+        logger,
+        "Ollama failed after retries; switching to fallback",
+        level="warning",
+        model=settings.ollama_model,
+        error=str(last_error),
+        latency_ms=round(elapsed_ms, 2),
+    )
+    return _fallback_analyze(truncated_text, active_prompt_version, elapsed_ms)
 
 
 def analyze_pending_comments(limit: int = 50) -> Dict[str, Any]:
-    """Process unanalyzed comments (is_analyzed=0) sequentially and update SQLite."""
+    """Process unanalyzed comments (is_analyzed=0) sequentially (concurrency=1) and update SQLite."""
     init_db()
     pending = get_unanalyzed_comments(limit=limit)
     status = check_ollama_status()
     ollama_ready = bool(status.get("available") and status.get("model_ready"))
+
     if not ollama_ready:
-        logger.warning("Ollama model '%s' not ready (%s); running batch in fallback mode.", settings.ollama_model, status.get("error"))
+        log_event(
+            logger,
+            "Ollama model not ready; running sequential batch in fallback mode",
+            level="warning",
+            configured_model=settings.ollama_model,
+            gpu_processor=status.get("gpu_processor"),
+            error=status.get("error"),
+        )
 
     processed = 0
     ollama_count = 0
     fallback_count = 0
+    latencies: List[float] = []
 
     for item in pending:
         result = analyze_comment(
@@ -347,21 +469,32 @@ def analyze_pending_comments(limit: int = 50) -> Dict[str, Any]:
             region=result["region"],
             summary_uz=result["summary_uz"],
             analysis_source=result.get("analysis_source", "ollama"),
+            evidence_quote=result.get("evidence_quote"),
+            confidence=result.get("confidence"),
+            model_name=result.get("model_name"),
+            prompt_version=result.get("prompt_version"),
+            latency_ms=result.get("latency_ms"),
         )
         processed += 1
+        latencies.append(float(result.get("latency_ms", 0.0)))
         if result.get("analysis_source") == "ollama":
             ollama_count += 1
         else:
             fallback_count += 1
 
-    return {
+    avg_latency_ms = round(sum(latencies) / len(latencies), 2) if latencies else 0.0
+    summary = {
         "processed": processed,
         "ollama_analyzed": ollama_count,
         "fallback_analyzed": fallback_count,
+        "avg_latency_ms": avg_latency_ms,
+        "gpu_processor": get_ollama_gpu_processor(),
+        "prompt_version": settings.prompt_version,
     }
+    log_event(logger, "Batch analysis completed", **summary)
+    return summary
 
 
 if __name__ == "__main__":
-    logging.basicConfig(level=logging.INFO)
     print("Ollama status:", check_ollama_status())
     print("Analysis run:", analyze_pending_comments(limit=50))
