@@ -151,6 +151,9 @@ activemq-data/
 
 # Environments
 .env
+.env.txt
+.env.*
+!.env.example
 .envrc
 .venv
 env/
@@ -158,6 +161,14 @@ venv/
 ENV/
 env.bak/
 venv.bak/
+
+# Social Listening local database & Telegram sessions
+*.db
+*.db-journal
+*.db-wal
+*.db-shm
+*.session
+*.session-journal
 
 # Conda environments
 conda-meta/

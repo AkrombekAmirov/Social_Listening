@@ -1,0 +1,414 @@
+"""SQLite database schema and data-access layer (structured for easy PostgreSQL migration)."""
+
+from __future__ import annotations
+
+import sqlite3
+from contextlib import contextmanager
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Dict, Iterator, List, Optional
+
+from config import settings
+
+SCHEMA_SQL = """
+CREATE TABLE IF NOT EXISTS sources (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    platform TEXT NOT NULL,
+    name TEXT NOT NULL,
+    handle_or_url TEXT NOT NULL,
+    is_active INTEGER NOT NULL DEFAULT 1,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    UNIQUE(platform, handle_or_url)
+);
+
+CREATE TABLE IF NOT EXISTS contents (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    source_id INTEGER,
+    platform TEXT NOT NULL,
+    external_id TEXT NOT NULL,
+    title TEXT NOT NULL,
+    url TEXT NOT NULL,
+    embed_url TEXT,
+    published_at TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    FOREIGN KEY (source_id) REFERENCES sources(id) ON DELETE SET NULL,
+    UNIQUE(platform, external_id)
+);
+
+CREATE TABLE IF NOT EXISTS comments (
+    id INTEGER PRIMARY KEY AUTOINCREMENT,
+    content_id INTEGER NOT NULL,
+    external_id TEXT,
+    author TEXT NOT NULL DEFAULT 'Anonim',
+    text TEXT NOT NULL,
+    published_at TEXT,
+    sentiment TEXT,
+    urgency TEXT,
+    category TEXT,
+    region TEXT,
+    summary_uz TEXT,
+    is_analyzed INTEGER NOT NULL DEFAULT 0,
+    analyzed_at TEXT,
+    analysis_source TEXT,
+    created_at TEXT NOT NULL DEFAULT (datetime('now')),
+    FOREIGN KEY (content_id) REFERENCES contents(id) ON DELETE CASCADE,
+    UNIQUE(content_id, external_id)
+);
+
+CREATE INDEX IF NOT EXISTS idx_contents_platform ON contents(platform);
+CREATE INDEX IF NOT EXISTS idx_comments_content_id ON comments(content_id);
+CREATE INDEX IF NOT EXISTS idx_comments_is_analyzed ON comments(is_analyzed);
+CREATE INDEX IF NOT EXISTS idx_comments_sentiment ON comments(sentiment);
+CREATE INDEX IF NOT EXISTS idx_comments_urgency ON comments(urgency);
+CREATE INDEX IF NOT EXISTS idx_comments_category ON comments(category);
+CREATE INDEX IF NOT EXISTS idx_comments_published_at ON comments(published_at);
+"""
+
+
+def _utc_now_iso() -> str:
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+@contextmanager
+def get_connection(db_path: Optional[str] = None) -> Iterator[sqlite3.Connection]:
+    path = db_path or settings.db_path
+    Path(path).parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(path, timeout=30.0)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA foreign_keys = ON;")
+    conn.execute("PRAGMA journal_mode = WAL;")
+    try:
+        yield conn
+        conn.commit()
+    except Exception:
+        conn.rollback()
+        raise
+    finally:
+        conn.close()
+
+
+def init_db(db_path: Optional[str] = None) -> None:
+    with get_connection(db_path) as conn:
+        conn.executescript(SCHEMA_SQL)
+
+
+def upsert_source(
+    platform: str,
+    name: str,
+    handle_or_url: str,
+    is_active: bool = True,
+    db_path: Optional[str] = None,
+) -> int:
+    with get_connection(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO sources (platform, name, handle_or_url, is_active)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(platform, handle_or_url)
+            DO UPDATE SET name = excluded.name, is_active = excluded.is_active
+            """,
+            (platform.lower(), name, handle_or_url, 1 if is_active else 0),
+        )
+        row = conn.execute(
+            "SELECT id FROM sources WHERE platform = ? AND handle_or_url = ?",
+            (platform.lower(), handle_or_url),
+        ).fetchone()
+        return int(row["id"])
+
+
+def upsert_content(
+    platform: str,
+    external_id: str,
+    title: str,
+    url: str,
+    embed_url: Optional[str] = None,
+    published_at: Optional[str] = None,
+    source_id: Optional[int] = None,
+    db_path: Optional[str] = None,
+) -> int:
+    with get_connection(db_path) as conn:
+        conn.execute(
+            """
+            INSERT INTO contents (source_id, platform, external_id, title, url, embed_url, published_at)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT(platform, external_id)
+            DO UPDATE SET
+                title = excluded.title,
+                url = excluded.url,
+                embed_url = COALESCE(excluded.embed_url, contents.embed_url),
+                published_at = COALESCE(excluded.published_at, contents.published_at),
+                source_id = COALESCE(excluded.source_id, contents.source_id)
+            """,
+            (source_id, platform.lower(), external_id, title, url, embed_url, published_at),
+        )
+        row = conn.execute(
+            "SELECT id FROM contents WHERE platform = ? AND external_id = ?",
+            (platform.lower(), external_id),
+        ).fetchone()
+        return int(row["id"])
+
+
+def insert_comment(
+    content_id: int,
+    text: str,
+    author: str = "Anonim",
+    external_id: Optional[str] = None,
+    published_at: Optional[str] = None,
+    sentiment: Optional[str] = None,
+    urgency: Optional[str] = None,
+    category: Optional[str] = None,
+    region: Optional[str] = None,
+    summary_uz: Optional[str] = None,
+    is_analyzed: int = 0,
+    analysis_source: Optional[str] = None,
+    db_path: Optional[str] = None,
+) -> Optional[int]:
+    """Insert a comment if not already present (by content_id + external_id). Returns row id or None if skipped."""
+    text_clean = (text or "").strip()
+    if not text_clean:
+        return None
+
+    analyzed_at = _utc_now_iso() if is_analyzed else None
+    with get_connection(db_path) as conn:
+        cur = conn.execute(
+            """
+            INSERT OR IGNORE INTO comments (
+                content_id, external_id, author, text, published_at,
+                sentiment, urgency, category, region, summary_uz,
+                is_analyzed, analyzed_at, analysis_source
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                content_id,
+                external_id,
+                author or "Anonim",
+                text_clean,
+                published_at or _utc_now_iso(),
+                sentiment,
+                urgency,
+                category,
+                region,
+                summary_uz,
+                is_analyzed,
+                analyzed_at,
+                analysis_source,
+            ),
+        )
+        return cur.lastrowid if cur.rowcount > 0 else None
+
+
+def get_unanalyzed_comments(limit: int = 50, db_path: Optional[str] = None) -> List[Dict[str, Any]]:
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            """
+            SELECT c.id, c.text, c.author, c.published_at,
+                   ct.title AS content_title, ct.platform
+            FROM comments c
+            JOIN contents ct ON ct.id = c.content_id
+            WHERE c.is_analyzed = 0
+            ORDER BY c.id ASC
+            LIMIT ?
+            """,
+            (limit,),
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
+def update_comment_analysis(
+    comment_id: int,
+    sentiment: str,
+    urgency: str,
+    category: str,
+    region: Optional[str],
+    summary_uz: str,
+    analysis_source: str = "ollama",
+    db_path: Optional[str] = None,
+) -> None:
+    with get_connection(db_path) as conn:
+        conn.execute(
+            """
+            UPDATE comments
+            SET sentiment = ?,
+                urgency = ?,
+                category = ?,
+                region = ?,
+                summary_uz = ?,
+                is_analyzed = 1,
+                analyzed_at = ?,
+                analysis_source = ?
+            WHERE id = ?
+            """,
+            (
+                sentiment,
+                urgency,
+                category,
+                region,
+                summary_uz,
+                _utc_now_iso(),
+                analysis_source,
+                comment_id,
+            ),
+        )
+
+
+def get_stats(db_path: Optional[str] = None) -> Dict[str, Any]:
+    today_prefix = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    with get_connection(db_path) as conn:
+        total = conn.execute("SELECT COUNT(*) AS cnt FROM comments").fetchone()["cnt"]
+        analyzed = conn.execute("SELECT COUNT(*) AS cnt FROM comments WHERE is_analyzed = 1").fetchone()["cnt"]
+        high_urgency = conn.execute("SELECT COUNT(*) AS cnt FROM comments WHERE urgency = 'high'").fetchone()["cnt"]
+        today_count = conn.execute(
+            "SELECT COUNT(*) AS cnt FROM comments WHERE published_at LIKE ? OR created_at LIKE ?",
+            (f"{today_prefix}%", f"{today_prefix}%"),
+        ).fetchone()["cnt"]
+
+        sentiments = {"positive": 0, "neutral": 0, "negative": 0}
+        for row in conn.execute(
+            "SELECT sentiment, COUNT(*) AS cnt FROM comments WHERE sentiment IS NOT NULL GROUP BY sentiment"
+        ):
+            if row["sentiment"] in sentiments:
+                sentiments[row["sentiment"]] = row["cnt"]
+
+        categories = [
+            {"category": row["category"], "count": row["cnt"]}
+            for row in conn.execute(
+                """
+                SELECT COALESCE(category, 'boshqa') AS category, COUNT(*) AS cnt
+                FROM comments
+                WHERE is_analyzed = 1
+                GROUP BY COALESCE(category, 'boshqa')
+                ORDER BY cnt DESC
+                """
+            )
+        ]
+
+        regions = [
+            {"region": row["region"], "count": row["cnt"]}
+            for row in conn.execute(
+                """
+                SELECT region, COUNT(*) AS cnt
+                FROM comments
+                WHERE region IS NOT NULL AND TRIM(region) != ''
+                GROUP BY region
+                ORDER BY cnt DESC
+                LIMIT 15
+                """
+            )
+        ]
+
+        platforms = [
+            {"platform": row["platform"], "count": row["cnt"]}
+            for row in conn.execute(
+                """
+                SELECT ct.platform, COUNT(*) AS cnt
+                FROM comments c
+                JOIN contents ct ON ct.id = c.content_id
+                GROUP BY ct.platform
+                ORDER BY cnt DESC
+                """
+            )
+        ]
+
+        return {
+            "total_comments": total,
+            "analyzed_comments": analyzed,
+            "unanalyzed_comments": total - analyzed,
+            "high_urgency": high_urgency,
+            "today_comments": today_count,
+            "sentiments": sentiments,
+            "categories": categories,
+            "regions": regions,
+            "platforms": platforms,
+        }
+
+
+def query_comments(
+    platform: Optional[str] = None,
+    sentiment: Optional[str] = None,
+    urgency: Optional[str] = None,
+    category: Optional[str] = None,
+    region: Optional[str] = None,
+    search: Optional[str] = None,
+    limit: int = 100,
+    offset: int = 0,
+    db_path: Optional[str] = None,
+) -> Dict[str, Any]:
+    clauses: List[str] = []
+    params: List[Any] = []
+
+    if platform:
+        clauses.append("ct.platform = ?")
+        params.append(platform.lower())
+    if sentiment:
+        clauses.append("c.sentiment = ?")
+        params.append(sentiment.lower())
+    if urgency:
+        clauses.append("c.urgency = ?")
+        params.append(urgency.lower())
+    if category:
+        clauses.append("c.category = ?")
+        params.append(category.lower())
+    if region:
+        clauses.append("LOWER(c.region) = LOWER(?)")
+        params.append(region.strip())
+    if search:
+        like = f"%{search.strip()}%"
+        clauses.append("(c.text LIKE ? OR c.summary_uz LIKE ? OR c.author LIKE ? OR ct.title LIKE ?)")
+        params.extend([like, like, like, like])
+
+    where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+
+    with get_connection(db_path) as conn:
+        total = conn.execute(
+            f"""
+            SELECT COUNT(*) AS cnt
+            FROM comments c
+            JOIN contents ct ON ct.id = c.content_id
+            {where_sql}
+            """,
+            params,
+        ).fetchone()["cnt"]
+
+        rows = conn.execute(
+            f"""
+            SELECT
+                c.id,
+                c.content_id,
+                c.author,
+                c.text,
+                c.published_at,
+                c.sentiment,
+                c.urgency,
+                c.category,
+                c.region,
+                c.summary_uz,
+                c.is_analyzed,
+                c.analyzed_at,
+                c.analysis_source,
+                ct.platform,
+                ct.external_id AS content_external_id,
+                ct.title AS content_title,
+                ct.url AS content_url,
+                ct.embed_url AS content_embed_url,
+                ct.published_at AS content_published_at,
+                s.name AS source_name
+            FROM comments c
+            JOIN contents ct ON ct.id = c.content_id
+            LEFT JOIN sources s ON s.id = ct.source_id
+            {where_sql}
+            ORDER BY
+                CASE c.urgency WHEN 'high' THEN 0 WHEN 'medium' THEN 1 WHEN 'low' THEN 2 ELSE 3 END,
+                c.published_at DESC,
+                c.id DESC
+            LIMIT ? OFFSET ?
+            """,
+            [*params, limit, offset],
+        ).fetchall()
+
+        return {
+            "total": total,
+            "limit": limit,
+            "offset": offset,
+            "items": [dict(r) for r in rows],
+        }
