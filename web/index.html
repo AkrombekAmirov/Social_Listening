@@ -721,8 +721,11 @@
         if (st.error) {
           scanNoticeText.textContent = `Skanerlashda xatolik: ${st.error}`;
         } else {
-          const analyzed = st.last_result?.analysis?.processed ?? 0;
-          scanNoticeText.textContent = `Skanerlash yakunlandi! AI tomonidan yangi tahlil qilingan izohlar: ${analyzed} ta.`;
+          const r = st.last_result || {};
+          const ins = r.inserted ?? 0;
+          const dup = r.duplicates_skipped ?? 0;
+          const analyzed = r.analyzed ?? r.analysis?.processed ?? 0;
+          scanNoticeText.textContent = `Skanerlash yakunlandi! Yangi: ${ins} ta, dublikat o'tkazib yuborildi: ${dup} ta, AI tahlil: ${analyzed} ta.`;
         }
         await Promise.all([loadStats(), loadComments()]);
       }
@@ -739,7 +742,7 @@
         await fetch("/api/scan", {
           method: "POST",
           headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ platforms: ["youtube", "news", "telegram"], analyze_limit: 50 }),
+          body: JSON.stringify({ sources: ["rss", "youtube", "telegram"], max_items_per_source: 10, dry_run: false, analyze_limit: 30 }),
         });
         setTimeout(pollScanStatus, 2000);
       } catch (err) {

@@ -6,7 +6,7 @@ import json
 import logging
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict
+from typing import Any, Dict, Optional
 
 from config import BASE_DIR
 
@@ -55,6 +55,16 @@ def get_logger(name: str = "social_listening") -> logging.Logger:
     logger.addHandler(file_handler)
     logger.addHandler(console_handler)
     return logger
+
+
+def mask_secret(value: Optional[str], visible_prefix: int = 3, visible_suffix: int = 3) -> str:
+    """Mask API keys, tokens, or phone numbers before writing to logs."""
+    if not value:
+        return "<missing>"
+    s = str(value).strip()
+    if len(s) <= visible_prefix + visible_suffix:
+        return "***"
+    return f"{s[:visible_prefix]}***{s[-visible_suffix:]}"
 
 
 def log_event(logger: logging.Logger, message: str, level: str = "info", **fields: Any) -> None:

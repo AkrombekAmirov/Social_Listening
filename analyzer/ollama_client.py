@@ -19,10 +19,12 @@ from analyzer.schemas import CommentAnalysis
 from config import BASE_DIR, settings
 from database import (
     get_comments_for_reanalysis,
+    get_latest_latency_ms,
     get_unanalyzed_comments,
     init_db,
     update_comment_analysis,
 )
+from utils.alerts import dispatch_high_urgency_alerts
 from utils.logger import get_logger, log_event
 
 logger = get_logger("social_listening.analyzer")
@@ -174,6 +176,12 @@ def check_ollama_status() -> Dict[str, Any]:
     """Check if local Ollama server is running, model is pulled, and report GPU processor state."""
     url = f"{settings.ollama_base_url.rstrip('/')}/api/tags"
     gpu_processor = get_ollama_gpu_processor()
+    last_lat = _runtime_state["last_latency_ms"]
+    if last_lat is None:
+        try:
+            last_lat = get_latest_latency_ms()
+        except Exception:
+            last_lat = None
     try:
         with httpx.Client(timeout=3.0) as client:
             resp = client.get(url)
@@ -193,7 +201,7 @@ def check_ollama_status() -> Dict[str, Any]:
                 "installed_models": models,
                 "gpu_processor": gpu_processor,
                 "vram_profile": _runtime_state["active_vram_profile"],
-                "last_latency_ms": _runtime_state["last_latency_ms"],
+                "last_latency_ms": last_lat,
                 "prompt_version": settings.prompt_version,
                 "error": None if has_model else f"Model '{settings.ollama_model}' topilmadi. `ollama pull {settings.ollama_model}` bajaring.",
             }
@@ -207,7 +215,7 @@ def check_ollama_status() -> Dict[str, Any]:
             "installed_models": [],
             "gpu_processor": gpu_processor,
             "vram_profile": _runtime_state["active_vram_profile"],
-            "last_latency_ms": _runtime_state["last_latency_ms"],
+            "last_latency_ms": last_lat,
             "prompt_version": settings.prompt_version,
             "error": str(exc),
         }
@@ -552,6 +560,7 @@ def _process_comment_batch(
     ollama_count = 0
     fallback_count = 0
     latencies: List[float] = []
+    analyzed_items: List[Dict[str, Any]] = []
 
     for item in comments:
         result = analyze_comment(
@@ -577,20 +586,24 @@ def _process_comment_batch(
         )
         processed += 1
         latencies.append(float(result.get("latency_ms", 0.0)))
+        analyzed_items.append({"comment_id": item["id"], **result})
         if result.get("analysis_source") == "ollama":
             ollama_count += 1
         else:
             fallback_count += 1
 
     avg_latency_ms = round(sum(latencies) / len(latencies), 2) if latencies else 0.0
+    alert_summary = dispatch_high_urgency_alerts(analyzed_items)
     summary = {
         "processed": processed,
         "ollama_analyzed": ollama_count,
         "fallback_analyzed": fallback_count,
         "avg_latency_ms": avg_latency_ms,
+        "last_latency_ms": _runtime_state["last_latency_ms"],
         "gpu_processor": get_ollama_gpu_processor(),
         "vram_profile": _runtime_state["active_vram_profile"],
         "prompt_version": active_prompt,
+        "alerts": alert_summary,
     }
     log_event(logger, "Batch analysis completed", **summary)
     return summary

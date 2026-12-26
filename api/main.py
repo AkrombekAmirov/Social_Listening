@@ -55,8 +55,123 @@ scan_state: Dict[str, Any] = {
 
 
 class ScanRequest(BaseModel):
-    platforms: Optional[List[str]] = None  # ["youtube", "news", "telegram"]
-    analyze_limit: int = 50
+    dry_run: bool = False
+    sources: Optional[List[str]] = None  # ["rss", "youtube", "telegram"]
+    platforms: Optional[List[str]] = None  # backward-compatible alias for sources
+    max_items_per_source: int = 10
+    analyze_limit: int = 30
+
+
+def _normalize_requested_sources(body: Optional[ScanRequest]) -> List[str]:
+    raw = (body.sources or body.platforms) if body else None
+    if not raw:
+        return ["rss", "youtube", "telegram"]
+    normalized: List[str] = []
+    for item in raw:
+        key = item.strip().lower()
+        if key == "news":
+            key = "rss"
+        if key in ("rss", "youtube", "telegram") and key not in normalized:
+            normalized.append(key)
+    return normalized or ["rss", "youtube", "telegram"]
+
+
+def _execute_scan(
+    target_sources: List[str],
+    dry_run: bool,
+    max_items_per_source: int,
+    analyze_limit: int,
+) -> Dict[str, Any]:
+    scan_state["running"] = True
+    scan_state["started_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    scan_state["error"] = None
+
+    by_source: Dict[str, Any] = {}
+    all_errors: List[str] = []
+    total_fetched = 0
+    total_inserted = 0
+    total_dups = 0
+    analysis_result: Optional[Dict[str, Any]] = None
+
+    try:
+        if "rss" in target_sources:
+            res = collect_news(max_items_per_feed=max_items_per_source, dry_run=dry_run)
+            by_source["rss"] = res
+            total_fetched += int(res.get("fetched", 0))
+            total_inserted += int(res.get("inserted", 0))
+            total_dups += int(res.get("duplicates_skipped", 0))
+            all_errors.extend(res.get("errors", []))
+
+        if "youtube" in target_sources:
+            res = collect_youtube(
+                max_videos_per_query=2,
+                max_items_per_source=max_items_per_source,
+                dry_run=dry_run,
+            )
+            by_source["youtube"] = res
+            total_fetched += int(res.get("fetched", 0))
+            total_inserted += int(res.get("inserted", 0))
+            total_dups += int(res.get("duplicates_skipped", 0))
+            all_errors.extend(res.get("errors", []))
+
+        if "telegram" in target_sources:
+            res = collect_telegram(
+                posts_per_channel=3,
+                max_items_per_source=max_items_per_source,
+                dry_run=dry_run,
+                interactive_auth=False,
+            )
+            by_source["telegram"] = res
+            total_fetched += int(res.get("fetched", 0))
+            total_inserted += int(res.get("inserted", 0))
+            total_dups += int(res.get("duplicates_skipped", 0))
+            all_errors.extend(res.get("errors", []))
+
+        if not dry_run:
+            # Always run sequential (concurrency=1) balanced 4 GB VRAM analysis
+            analysis_result = analyze_pending_comments(
+                limit=analyze_limit,
+                vram_profile="balanced",
+            )
+
+        ollama_now = check_ollama_status()
+        summary = {
+            "dry_run": dry_run,
+            "sources": target_sources,
+            "fetched": total_fetched,
+            "inserted": total_inserted,
+            "duplicates_skipped": total_dups,
+            "analyzed": int(analysis_result.get("processed", 0)) if analysis_result else 0,
+            "fallback_used": int(analysis_result.get("fallback_analyzed", 0)) if analysis_result else 0,
+            "errors": all_errors,
+            "last_latency_ms": ollama_now.get("last_latency_ms"),
+            "gpu_processor": ollama_now.get("gpu_processor"),
+            "alerts": analysis_result.get("alerts") if analysis_result else None,
+            "by_source": by_source,
+            "analysis": analysis_result,
+        }
+        scan_state["last_result"] = summary
+        log_event(
+            logger,
+            "Scan pipeline completed",
+            dry_run=dry_run,
+            sources=target_sources,
+            fetched=total_fetched,
+            inserted=total_inserted,
+            duplicates_skipped=total_dups,
+            analyzed=summary["analyzed"],
+            fallback_used=summary["fallback_used"],
+            last_latency_ms=summary["last_latency_ms"],
+            gpu_processor=summary["gpu_processor"],
+        )
+        return summary
+    except Exception as exc:
+        logger.exception("Scan pipeline failed")
+        scan_state["error"] = str(exc)
+        raise
+    finally:
+        scan_state["running"] = False
+        scan_state["finished_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 @app.on_event("startup")
@@ -70,32 +185,8 @@ def _on_startup() -> None:
         active_model=settings.ollama_model,
         prompt_version=settings.prompt_version,
         gpu_processor=ollama.get("gpu_processor"),
+        last_latency_ms=ollama.get("last_latency_ms"),
     )
-
-
-def _run_scan_job(platforms: List[str], analyze_limit: int) -> None:
-    scan_state["running"] = True
-    scan_state["started_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-    scan_state["error"] = None
-    results: Dict[str, Any] = {"collectors": {}, "analysis": None}
-
-    try:
-        if "youtube" in platforms:
-            results["collectors"]["youtube"] = collect_youtube(max_videos_per_query=2, max_comments_per_video=15)
-        if "news" in platforms:
-            results["collectors"]["news"] = collect_news(max_items_per_feed=8)
-        if "telegram" in platforms:
-            results["collectors"]["telegram"] = collect_telegram(posts_per_channel=5, comments_per_post=10, interactive=False)
-
-        results["analysis"] = analyze_pending_comments(limit=analyze_limit)
-        scan_state["last_result"] = results
-        log_event(logger, "Background scan completed", platforms=platforms, analysis=results["analysis"])
-    except Exception as exc:
-        logger.exception("Background scan failed")
-        scan_state["error"] = str(exc)
-    finally:
-        scan_state["running"] = False
-        scan_state["finished_at"] = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 @app.get("/", response_class=HTMLResponse)
@@ -170,14 +261,30 @@ def api_scan(background_tasks: BackgroundTasks, body: Optional[ScanRequest] = No
             "scan": scan_state,
         }
 
-    platforms = (body.platforms if body and body.platforms else ["youtube", "news", "telegram"])
-    analyze_limit = body.analyze_limit if body else 50
-    background_tasks.add_task(_run_scan_job, platforms, analyze_limit)
+    req = body or ScanRequest()
+    target_sources = _normalize_requested_sources(req)
+    max_items = max(1, min(req.max_items_per_source, 25))
+    analyze_limit = max(1, min(req.analyze_limit, 100))
 
+    if req.dry_run:
+        result = _execute_scan(
+            target_sources=target_sources,
+            dry_run=True,
+            max_items_per_source=max_items,
+            analyze_limit=analyze_limit,
+        )
+        return {
+            "status": "dry_run_completed",
+            "message": "Dry-run tekshiruvi yakunlandi (bazaga yozilmadi).",
+            "result": result,
+        }
+
+    background_tasks.add_task(_execute_scan, target_sources, False, max_items, analyze_limit)
     return {
         "status": "started",
         "message": "Yig'ish va AI tahlil jarayoni fon rejimida ishga tushirildi.",
-        "platforms": platforms,
+        "sources": target_sources,
+        "max_items_per_source": max_items,
     }
 
 

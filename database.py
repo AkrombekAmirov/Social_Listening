@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Dict, Iterator, List, Optional
+from typing import Any, Dict, Iterator, List, Optional, Tuple
 
 from config import settings
 
@@ -93,7 +94,18 @@ MIGRATION_COLUMNS = {
     "model_name": "TEXT",
     "prompt_version": "TEXT",
     "latency_ms": "REAL",
+    "content_hash": "TEXT",
 }
+
+CONTENTS_MIGRATION_COLUMNS = {
+    "content_hash": "TEXT",
+}
+
+
+def compute_content_hash(*parts: Optional[str]) -> str:
+    """Deterministic SHA-256 hash over normalized text parts for deduplication."""
+    normalized = "|".join(" ".join((p or "").lower().split()) for p in parts)
+    return hashlib.sha256(normalized.encode("utf-8")).hexdigest()[:32]
 
 
 def init_db(db_path: Optional[str] = None) -> None:
@@ -105,6 +117,28 @@ def init_db(db_path: Optional[str] = None) -> None:
         for col_name, col_type in MIGRATION_COLUMNS.items():
             if col_name not in existing_cols:
                 conn.execute(f"ALTER TABLE comments ADD COLUMN {col_name} {col_type}")
+
+        existing_content_cols = {
+            row["name"] for row in conn.execute("PRAGMA table_info(contents)").fetchall()
+        }
+        for col_name, col_type in CONTENTS_MIGRATION_COLUMNS.items():
+            if col_name not in existing_content_cols:
+                conn.execute(f"ALTER TABLE contents ADD COLUMN {col_name} {col_type}")
+
+        # Backfill content_hash for any existing comments that don't have one yet
+        missing_hashes = conn.execute(
+            "SELECT id, content_id, text FROM comments WHERE content_hash IS NULL"
+        ).fetchall()
+        for row in missing_hashes:
+            h = compute_content_hash(str(row["content_id"]), row["text"])
+            conn.execute("UPDATE comments SET content_hash = ? WHERE id = ?", (h, row["id"]))
+
+        conn.execute(
+            "CREATE UNIQUE INDEX IF NOT EXISTS idx_comments_content_hash ON comments(content_id, content_hash)"
+        )
+        conn.execute(
+            "CREATE INDEX IF NOT EXISTS idx_contents_hash ON contents(platform, content_hash)"
+        )
 
 
 def upsert_source(
@@ -141,20 +175,22 @@ def upsert_content(
     source_id: Optional[int] = None,
     db_path: Optional[str] = None,
 ) -> int:
+    c_hash = compute_content_hash(platform.lower(), url, title)
     with get_connection(db_path) as conn:
         conn.execute(
             """
-            INSERT INTO contents (source_id, platform, external_id, title, url, embed_url, published_at)
-            VALUES (?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO contents (source_id, platform, external_id, title, url, embed_url, published_at, content_hash)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(platform, external_id)
             DO UPDATE SET
                 title = excluded.title,
                 url = excluded.url,
                 embed_url = COALESCE(excluded.embed_url, contents.embed_url),
                 published_at = COALESCE(excluded.published_at, contents.published_at),
-                source_id = COALESCE(excluded.source_id, contents.source_id)
+                source_id = COALESCE(excluded.source_id, contents.source_id),
+                content_hash = COALESCE(excluded.content_hash, contents.content_hash)
             """,
-            (source_id, platform.lower(), external_id, title, url, embed_url, published_at),
+            (source_id, platform.lower(), external_id, title, url, embed_url, published_at, c_hash),
         )
         row = conn.execute(
             "SELECT id FROM contents WHERE platform = ? AND external_id = ?",
@@ -178,11 +214,12 @@ def insert_comment(
     analysis_source: Optional[str] = None,
     db_path: Optional[str] = None,
 ) -> Optional[int]:
-    """Insert a comment if not already present (by content_id + external_id). Returns row id or None if skipped."""
+    """Insert a comment if not already present (by content_id + external_id OR content_hash). Returns row id or None if duplicate."""
     text_clean = (text or "").strip()
     if not text_clean:
         return None
 
+    c_hash = compute_content_hash(str(content_id), text_clean)
     analyzed_at = _utc_now_iso() if is_analyzed else None
     with get_connection(db_path) as conn:
         cur = conn.execute(
@@ -190,9 +227,9 @@ def insert_comment(
             INSERT OR IGNORE INTO comments (
                 content_id, external_id, author, text, published_at,
                 sentiment, urgency, category, region, summary_uz,
-                is_analyzed, analyzed_at, analysis_source
+                is_analyzed, analyzed_at, analysis_source, content_hash
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 content_id,
@@ -208,9 +245,19 @@ def insert_comment(
                 is_analyzed,
                 analyzed_at,
                 analysis_source,
+                c_hash,
             ),
         )
         return cur.lastrowid if cur.rowcount > 0 else None
+
+
+def get_latest_latency_ms(db_path: Optional[str] = None) -> Optional[float]:
+    """Return the most recent analyzed comment latency_ms from SQLite."""
+    with get_connection(db_path) as conn:
+        row = conn.execute(
+            "SELECT latency_ms FROM comments WHERE latency_ms IS NOT NULL ORDER BY analyzed_at DESC, id DESC LIMIT 1"
+        ).fetchone()
+        return float(row["latency_ms"]) if row and row["latency_ms"] is not None else None
 
 
 def get_comments_for_reanalysis(

@@ -1,0 +1,74 @@
+[
+  {
+    "enabled": true,
+    "source_type": "rss",
+    "name": "Kun.uz",
+    "identifier": "https://kun.uz/news/rss",
+    "region_hint": null,
+    "max_items": 10,
+    "interval_sec": 1800
+  },
+  {
+    "enabled": true,
+    "source_type": "rss",
+    "name": "Gazeta.uz",
+    "identifier": "https://www.gazeta.uz/uz/rss/",
+    "region_hint": null,
+    "max_items": 10,
+    "interval_sec": 1800
+  },
+  {
+    "enabled": true,
+    "source_type": "rss",
+    "name": "Daryo.uz",
+    "identifier": "https://daryo.uz/rss",
+    "region_hint": null,
+    "max_items": 10,
+    "interval_sec": 1800
+  },
+  {
+    "enabled": true,
+    "source_type": "youtube",
+    "name": "YouTube: O'zbekiston maktab va ta'lim",
+    "identifier": "O'zbekiston maktab ta'lim vazirligi",
+    "region_hint": null,
+    "max_items": 10,
+    "interval_sec": 3600
+  },
+  {
+    "enabled": true,
+    "source_type": "youtube",
+    "name": "YouTube: O'qituvchilar va darsliklar",
+    "identifier": "o'qituvchilar maoshi darsliklar O'zbekiston",
+    "region_hint": null,
+    "max_items": 10,
+    "interval_sec": 3600
+  },
+  {
+    "enabled": true,
+    "source_type": "telegram",
+    "name": "@uzedu (Maktabgacha va maktab ta'limi)",
+    "identifier": "uzedu",
+    "region_hint": null,
+    "max_items": 10,
+    "interval_sec": 1800
+  },
+  {
+    "enabled": true,
+    "source_type": "telegram",
+    "name": "@eduuz (Oliy ta'lim, fan va innovatsiyalar)",
+    "identifier": "eduuz",
+    "region_hint": null,
+    "max_items": 10,
+    "interval_sec": 1800
+  },
+  {
+    "enabled": true,
+    "source_type": "telegram",
+    "name": "@xalq_talimi_info",
+    "identifier": "xalq_talimi_info",
+    "region_hint": null,
+    "max_items": 10,
+    "interval_sec": 1800
+  }
+]
