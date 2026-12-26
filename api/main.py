@@ -50,11 +50,12 @@ if WEB_DIR.exists():
 
 class ScanRequest(BaseModel):
     dry_run: bool = False
-    mode: str = "incremental"  # "incremental" | "historical"
-    sources: Optional[List[str]] = None  # ["rss", "youtube", "telegram"]
+    mode: str = "historical"  # "historical" | "incremental"
+    days_back: int = 10
+    sources: Optional[List[str]] = None  # ["telegram"] or ["rss", "youtube", "telegram"]
     platforms: Optional[List[str]] = None  # backward-compatible alias
-    max_items_per_source: int = 10
-    analyze_limit: int = 30
+    max_items_per_source: int = 300
+    analyze_limit: int = 200
     use_prefilter: bool = True
     use_cache: bool = True
     batch_size: int = 1
@@ -135,11 +136,16 @@ def api_live_metrics() -> Dict[str, Any]:
     return {
         "running": snap["running"],
         "phase": snap["phase"],
+        "days_back": snap.get("days_back", 10),
+        "cutoff_date": snap.get("cutoff_date"),
+        "posts_checked": snap.get("posts_checked", 0),
+        "comments_checked": snap.get("comments_checked", 0),
         "active_sources": len(all_sources),
         "active_channels": len(tg_channels),
         "active_groups": len(tg_groups),
         "collected_posts": stats["total_contents"],
         "collected_comments": stats["total_comments"],
+        "positive_hidden": stats.get("positive_hidden", 0),
         "newly_collected": last_res.get("inserted", 0),
         "duplicate_skipped": last_res.get("duplicates_skipped", 0),
         "pending_ai": stats["unanalyzed_comments"],
@@ -150,10 +156,14 @@ def api_live_metrics() -> Dict[str, Any]:
         "failed_items": snap["failed_items"],
         "current_source": snap["current_source"],
         "current_channel": snap["current_channel"],
+        "current_post_id": snap.get("current_post_id"),
+        "current_post_date": snap.get("current_post_date"),
         "current_post_url": snap["current_post_url"],
+        "current_comment_link": snap.get("current_comment_link"),
         "current_ai_task": snap["current_ai_task"],
         "collection_speed_ipm": snap["collection_speed_ipm"],
         "analysis_speed_cpm": snap["analysis_speed_cpm"],
+        "live_steps": snap.get("live_steps", []),
         "platforms": stats["platforms"],
         "checkpoints": list_checkpoints(),
     }
@@ -184,11 +194,12 @@ def api_comments(
     platform: Optional[str] = Query(default=None, description="youtube | telegram | news"),
     source: Optional[str] = Query(default=None, description="Alias for platform (e.g. telegram)"),
     channel: Optional[str] = Query(default=None, description="Channel filter (e.g. OTM_Minbari)"),
-    sentiment: Optional[str] = Query(default=None, description="positive | neutral | negative"),
+    sentiment: Optional[str] = Query(default=None, description="negative | neutral"),
     urgency: Optional[str] = Query(default=None, description="high | medium | low"),
     category: Optional[str] = Query(default=None),
     region: Optional[str] = Query(default=None),
     search: Optional[str] = Query(default=None),
+    exclude_positive: bool = Query(default=True, description="Ijobiy izohlarni yashirish (default: True)"),
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
 ) -> Dict[str, Any]:
@@ -201,6 +212,7 @@ def api_comments(
         category=category,
         region=region,
         search=search,
+        exclude_positive=exclude_positive,
         limit=limit,
         offset=offset,
     )
@@ -218,15 +230,17 @@ def api_scan(background_tasks: BackgroundTasks, body: Optional[ScanRequest] = No
 
     req = body or ScanRequest()
     target_sources = _normalize_requested_sources(req)
-    max_items = max(1, min(req.max_items_per_source, 50))
-    analyze_limit = max(1, min(req.analyze_limit, 200))
-    mode = req.mode if req.mode in ("incremental", "historical") else "incremental"
+    max_items = max(1, min(req.max_items_per_source, 500))
+    analyze_limit = max(1, min(req.analyze_limit, 500))
+    days_back = max(1, min(req.days_back, 60))
+    mode = req.mode if req.mode in ("incremental", "historical") else "historical"
 
     if req.dry_run:
         result = run_parallel_pipeline(
             target_sources=target_sources,
             dry_run=True,
             mode=mode,
+            days_back=days_back,
             max_items_per_source=max_items,
             analyze_limit=analyze_limit,
             use_prefilter=req.use_prefilter,
@@ -244,6 +258,7 @@ def api_scan(background_tasks: BackgroundTasks, body: Optional[ScanRequest] = No
         target_sources,
         False,
         mode,
+        days_back,
         max_items,
         analyze_limit,
         req.use_prefilter,
@@ -252,9 +267,10 @@ def api_scan(background_tasks: BackgroundTasks, body: Optional[ScanRequest] = No
     )
     return {
         "status": "started",
-        "message": "Parallel yig'ish va AI tahlil jarayoni fon rejimida ishga tushirildi.",
+        "message": f"Oxirgi {days_back} kunlik skanerlash (eng oxirgi postdan yuqoriga) va AI tahlil ishga tushirildi.",
         "sources": target_sources,
         "mode": mode,
+        "days_back": days_back,
         "max_items_per_source": max_items,
     }
 

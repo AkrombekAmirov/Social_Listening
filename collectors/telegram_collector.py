@@ -12,11 +12,12 @@ from __future__ import annotations
 import argparse
 import asyncio
 import time
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Dict, List, Optional
 
 from config import load_sources_config, settings
 from database import (
+    clear_all_monitoring_data,
     get_checkpoint,
     init_db,
     insert_comments_batch,
@@ -59,9 +60,10 @@ def _sender_name(sender: Any) -> str:
 
 async def _collect_telegram_async(
     channels: Optional[List[str]] = None,
-    posts_per_channel: int = 15,
-    max_items_per_source: int = 50,
-    mode: str = "incremental",  # "incremental" | "historical"
+    posts_per_channel: int = 100,
+    max_items_per_source: int = 300,
+    mode: str = "historical",  # "historical" | "incremental"
+    days_back: int = 10,
     include_replies: bool = True,
     dry_run: bool = False,
     interactive_auth: bool = False,
@@ -183,9 +185,21 @@ async def _collect_telegram_async(
             ch_cap = max(1, int(src["max_items"]))
             cp = None if dry_run else get_checkpoint(source_key)
             min_id = int(cp["last_message_id"]) if (mode == "incremental" and cp and cp.get("last_message_id")) else 0
+            now_utc = datetime.now(timezone.utc)
+            cutoff_dt = now_utc - timedelta(days=days_back) if days_back and days_back > 0 else None
+            cutoff_str = cutoff_dt.strftime("%Y-%m-%d %H:%M UTC") if cutoff_dt else "chegarasiz"
 
             if progress_callback:
-                progress_callback({"current_source": "telegram", "current_channel": f"@{clean_user}", "current_post_url": f"https://t.me/{clean_user}"})
+                progress_callback(
+                    {
+                        "current_source": "telegram",
+                        "current_channel": f"@{clean_user}",
+                        "current_post_url": f"https://t.me/{clean_user}",
+                        "days_back": days_back,
+                        "cutoff_date": cutoff_str,
+                        "step_message": f"@{clean_user}: eng oxirgi postdan yuqoriga qarab oxirgi {days_back} kunlik ({cutoff_str} gacha) tekshirish boshlandi...",
+                    }
+                )
 
             try:
                 entity = await client.get_entity(clean_user)
@@ -216,13 +230,25 @@ async def _collect_telegram_async(
                 ch_max_msg_id = min_id
                 batch_rows: List[Dict[str, Any]] = []
 
-                # Paginated streaming iterator (never loads full history into RAM)
+                # Paginated streaming iterator from NEWEST post backwards over the last `days_back` days
                 iter_kwargs: Dict[str, Any] = {"limit": posts_per_channel}
                 if min_id > 0:
                     iter_kwargs["min_id"] = min_id
 
                 async for msg in client.iter_messages(entity, **iter_kwargs):
-                    if (ch_posts + ch_comments) >= ch_cap:
+                    # Stop cleanly once we walk past the 10-day cutoff window
+                    if cutoff_dt and getattr(msg, "date", None):
+                        msg_utc = msg.date.astimezone(timezone.utc)
+                        if msg_utc < cutoff_dt:
+                            if progress_callback:
+                                progress_callback(
+                                    {
+                                        "step_message": f"@{clean_user}: oxirgi {days_back} kunlik chegaraga yetildi ({cutoff_str}). Post tekshiruvi yakunlandi.",
+                                    }
+                                )
+                            break
+
+                    if ch_comments >= ch_cap:
                         break
                     if msg.id and msg.id > ch_max_msg_id:
                         ch_max_msg_id = int(msg.id)
@@ -231,13 +257,24 @@ async def _collect_telegram_async(
 
                     post_url = f"https://t.me/{clean_user}/{msg.id}"
                     pub_iso = _msg_iso(msg.date)
+                    pub_short = msg.date.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M") if msg.date else ""
                     edit_iso = _msg_iso(getattr(msg, "edit_date", None))
                     first_line = msg.message.strip().splitlines()[0][:140]
                     posts_seen += 1
                     ch_posts += 1
 
                     if progress_callback:
-                        progress_callback({"current_source": "telegram", "current_channel": f"@{clean_user}", "current_post_url": post_url})
+                        progress_callback(
+                            {
+                                "current_source": "telegram",
+                                "current_channel": f"@{clean_user}",
+                                "current_post_id": msg.id,
+                                "current_post_date": pub_short,
+                                "current_post_url": post_url,
+                                "posts_checked": posts_seen,
+                                "step_message": f"Post #{msg.id} ({pub_short}) tekshirilmoqda: \"{first_line[:65]}\"",
+                            }
+                        )
 
                     content_id = (
                         None
@@ -277,7 +314,8 @@ async def _collect_telegram_async(
                             )
                         continue
 
-                    # For broadcast channels, collect linked discussion comments when include_replies=True
+                    # For broadcast channels, collect linked discussion comments with exact Copy message link
+                    post_reply_count = 0
                     if include_replies and getattr(msg, "replies", None) and msg.replies.comments:
                         remaining = max(1, ch_cap - ch_comments)
                         try:
@@ -290,6 +328,7 @@ async def _collect_telegram_async(
                                     if getattr(reply, "reply_to", None) and getattr(reply.reply_to, "reply_to_msg_id", None)
                                     else str(msg.id)
                                 )
+                                # Official Telegram "Copy message link" format for channel post comments
                                 reply_permalink = (
                                     f"https://t.me/{clean_user}/{msg.id}?comment={reply.id}"
                                     if getattr(reply, "id", None)
@@ -298,6 +337,7 @@ async def _collect_telegram_async(
                                 fetched += 1
                                 comments_seen += 1
                                 ch_comments += 1
+                                post_reply_count += 1
                                 if not dry_run and content_id is not None:
                                     batch_rows.append(
                                         {
@@ -313,8 +353,24 @@ async def _collect_telegram_async(
                                             "edited_at": _msg_iso(getattr(reply, "edit_date", None)),
                                         }
                                     )
+                                if progress_callback:
+                                    progress_callback(
+                                        {
+                                            "comments_checked": comments_seen,
+                                            "current_comment_link": reply_permalink,
+                                        }
+                                    )
                         except MsgIdInvalidError:
                             pass
+
+                    if progress_callback:
+                        progress_callback(
+                            {
+                                "posts_checked": posts_seen,
+                                "comments_checked": comments_seen,
+                                "step_message": f"Post #{msg.id}: {post_reply_count} ta izoh olindi (Copy message link tayyor).",
+                            }
+                        )
 
                 ch_ins, ch_dups = (0, 0) if dry_run else insert_comments_batch(batch_rows)
                 inserted += ch_ins
@@ -474,9 +530,10 @@ async def _run_live_monitor_async() -> None:
 
 def collect_telegram(
     channels: Optional[List[str]] = None,
-    posts_per_channel: int = 15,
-    max_items_per_source: int = 50,
-    mode: str = "incremental",
+    posts_per_channel: int = 100,
+    max_items_per_source: int = 300,
+    mode: str = "historical",
+    days_back: int = 10,
     include_replies: bool = True,
     dry_run: bool = False,
     interactive_auth: bool = False,
@@ -492,6 +549,7 @@ def collect_telegram(
                 posts_per_channel=posts_per_channel,
                 max_items_per_source=max_items_per_source,
                 mode=mode,
+                days_back=days_back,
                 include_replies=include_replies,
                 dry_run=dry_run,
                 interactive_auth=interactive_auth,
@@ -508,11 +566,17 @@ def _cli() -> None:
     parser.add_argument("--include-replies", action=argparse.BooleanOptionalAction, default=True, help="Collect discussion replies under posts (default: True).")
     parser.add_argument("--auth", action="store_true", help="1-time interactive Telethon sign-in.")
     parser.add_argument("--dry-run", action="store_true", help="Test connectivity without DB writes.")
-    parser.add_argument("--mode", choices=["incremental", "historical"], default="incremental")
-    parser.add_argument("--max-items", type=int, default=50)
-    parser.add_argument("--posts-limit", type=int, default=15)
+    parser.add_argument("--reset-db", action="store_true", help="Clear old monitoring data before scanning.")
+    parser.add_argument("--mode", choices=["incremental", "historical"], default="historical")
+    parser.add_argument("--days", type=int, default=10, help="Scan from newest post backwards for N days (default: 10).")
+    parser.add_argument("--max-items", type=int, default=300)
+    parser.add_argument("--posts-limit", type=int, default=100)
     parser.add_argument("--live", action="store_true", help="Start read-only event-based live monitor.")
     args = parser.parse_args()
+
+    if args.reset_db and not args.dry_run:
+        cleared = clear_all_monitoring_data(keep_cache=True)
+        print("Cleared old DB data:", cleared)
 
     if args.live:
         asyncio.run(_run_live_monitor_async())
@@ -524,6 +588,7 @@ def _cli() -> None:
                 posts_per_channel=args.posts_limit,
                 max_items_per_source=args.max_items,
                 mode=args.mode,
+                days_back=args.days,
                 include_replies=args.include_replies,
                 dry_run=args.dry_run,
                 interactive_auth=args.auth,

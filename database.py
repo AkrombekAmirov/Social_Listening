@@ -761,17 +761,39 @@ def get_issues_summary(limit: int = 20, db_path: Optional[str] = None) -> List[D
         return [dict(r) for r in rows]
 
 
-def get_stats(db_path: Optional[str] = None) -> Dict[str, Any]:
-    today_prefix = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+def clear_all_monitoring_data(keep_cache: bool = True, db_path: Optional[str] = None) -> Dict[str, int]:
+    """Wipe all old demo/legacy comments, contents, sources, issues, and checkpoints cleanly."""
+    init_db(db_path)
     with get_connection(db_path) as conn:
-        total = conn.execute("SELECT COUNT(*) AS cnt FROM comments").fetchone()["cnt"]
+        old_comments = conn.execute("SELECT COUNT(*) FROM comments").fetchone()[0]
+        old_contents = conn.execute("SELECT COUNT(*) FROM contents").fetchone()[0]
+        conn.execute("DELETE FROM issue_comments")
+        conn.execute("DELETE FROM issues")
+        conn.execute("DELETE FROM comments")
+        conn.execute("DELETE FROM contents")
+        conn.execute("DELETE FROM sources")
+        conn.execute("DELETE FROM collection_checkpoints")
+        conn.execute("DELETE FROM collection_logs")
+        if not keep_cache:
+            conn.execute("DELETE FROM analysis_cache")
+        return {"deleted_comments": old_comments, "deleted_contents": old_contents}
+
+
+def get_stats(exclude_positive: bool = True, db_path: Optional[str] = None) -> Dict[str, Any]:
+    today_prefix = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    pos_clause = "AND (sentiment IS NULL OR sentiment != 'positive')" if exclude_positive else ""
+    c_pos_clause = "AND (c.sentiment IS NULL OR c.sentiment != 'positive')" if exclude_positive else ""
+    with get_connection(db_path) as conn:
+        total_raw = conn.execute("SELECT COUNT(*) AS cnt FROM comments").fetchone()["cnt"]
+        total = conn.execute(f"SELECT COUNT(*) AS cnt FROM comments WHERE 1=1 {pos_clause}").fetchone()["cnt"]
+        positive_hidden = conn.execute("SELECT COUNT(*) AS cnt FROM comments WHERE sentiment = 'positive'").fetchone()["cnt"]
         total_contents = conn.execute("SELECT COUNT(*) AS cnt FROM contents").fetchone()["cnt"]
-        analyzed = conn.execute("SELECT COUNT(*) AS cnt FROM comments WHERE is_analyzed = 1").fetchone()["cnt"]
+        analyzed = conn.execute(f"SELECT COUNT(*) AS cnt FROM comments WHERE is_analyzed = 1 {pos_clause}").fetchone()["cnt"]
         prefiltered = conn.execute("SELECT COUNT(*) AS cnt FROM comments WHERE is_prefiltered = 1").fetchone()["cnt"]
         cache_hits = conn.execute("SELECT COUNT(*) AS cnt FROM comments WHERE cache_hit = 1").fetchone()["cnt"]
-        high_urgency = conn.execute("SELECT COUNT(*) AS cnt FROM comments WHERE urgency = 'high'").fetchone()["cnt"]
+        high_urgency = conn.execute(f"SELECT COUNT(*) AS cnt FROM comments WHERE urgency = 'high' {pos_clause}").fetchone()["cnt"]
         today_count = conn.execute(
-            "SELECT COUNT(*) AS cnt FROM comments WHERE published_at LIKE ? OR created_at LIKE ?",
+            f"SELECT COUNT(*) AS cnt FROM comments WHERE (published_at LIKE ? OR created_at LIKE ?) {pos_clause}",
             (f"{today_prefix}%", f"{today_prefix}%"),
         ).fetchone()["cnt"]
 
@@ -781,14 +803,16 @@ def get_stats(db_path: Optional[str] = None) -> Dict[str, Any]:
         ):
             if row["sentiment"] in sentiments:
                 sentiments[row["sentiment"]] = row["cnt"]
+        if exclude_positive:
+            sentiments["positive"] = 0
 
         categories = [
             {"category": row["category"], "count": row["cnt"]}
             for row in conn.execute(
-                """
+                f"""
                 SELECT COALESCE(category, 'boshqa') AS category, COUNT(*) AS cnt
                 FROM comments
-                WHERE is_analyzed = 1
+                WHERE is_analyzed = 1 {pos_clause}
                 GROUP BY COALESCE(category, 'boshqa')
                 ORDER BY cnt DESC
                 """
@@ -798,10 +822,10 @@ def get_stats(db_path: Optional[str] = None) -> Dict[str, Any]:
         regions = [
             {"region": row["region"], "count": row["cnt"]}
             for row in conn.execute(
-                """
+                f"""
                 SELECT region, COUNT(*) AS cnt
                 FROM comments
-                WHERE region IS NOT NULL AND TRIM(region) != ''
+                WHERE region IS NOT NULL AND TRIM(region) != '' {pos_clause}
                 GROUP BY region
                 ORDER BY cnt DESC
                 LIMIT 15
@@ -812,10 +836,11 @@ def get_stats(db_path: Optional[str] = None) -> Dict[str, Any]:
         platforms = [
             {"platform": row["platform"], "count": row["cnt"]}
             for row in conn.execute(
-                """
+                f"""
                 SELECT ct.platform, COUNT(*) AS cnt
                 FROM comments c
                 JOIN contents ct ON ct.id = c.content_id
+                WHERE 1=1 {c_pos_clause}
                 GROUP BY ct.platform
                 ORDER BY cnt DESC
                 """
@@ -825,8 +850,10 @@ def get_stats(db_path: Optional[str] = None) -> Dict[str, Any]:
         return {
             "total_contents": total_contents,
             "total_comments": total,
+            "total_raw_comments": total_raw,
+            "positive_hidden": positive_hidden,
             "analyzed_comments": analyzed,
-            "unanalyzed_comments": total - analyzed,
+            "unanalyzed_comments": max(0, total - analyzed),
             "prefiltered_comments": prefiltered,
             "cache_hit_comments": cache_hits,
             "high_urgency": high_urgency,
@@ -846,6 +873,7 @@ def query_comments(
     category: Optional[str] = None,
     region: Optional[str] = None,
     search: Optional[str] = None,
+    exclude_positive: bool = True,
     limit: int = 100,
     offset: int = 0,
     db_path: Optional[str] = None,
@@ -853,6 +881,8 @@ def query_comments(
     clauses: List[str] = []
     params: List[Any] = []
 
+    if exclude_positive and (sentiment or "").lower() != "positive":
+        clauses.append("(c.sentiment IS NULL OR c.sentiment != 'positive')")
     if platform:
         clauses.append("ct.platform = ?")
         params.append(platform.lower())

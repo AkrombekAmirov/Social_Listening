@@ -31,24 +31,51 @@ class LivePipelineState:
             "phase": "idle",  # idle | collecting | analyzing | done | error
             "started_at": None,
             "finished_at": None,
+            "days_back": 10,
+            "cutoff_date": None,
+            "posts_checked": 0,
+            "comments_checked": 0,
             "current_source": None,
             "current_channel": None,
+            "current_post_id": None,
+            "current_post_date": None,
             "current_post_url": None,
+            "current_comment_link": None,
             "current_ai_task": None,
             "collection_speed_ipm": 0.0,
             "analysis_speed_cpm": 0.0,
             "failed_items": 0,
+            "live_steps": [],
             "last_result": None,
             "error": None,
         }
 
     def update(self, **kwargs: Any) -> None:
         with self._lock:
+            step_msg = kwargs.pop("step_message", None)
             self.data.update(kwargs)
+            if step_msg:
+                steps: List[Dict[str, str]] = list(self.data.get("live_steps") or [])
+                steps.append(
+                    {
+                        "time": datetime.now(timezone.utc).strftime("%H:%M:%S"),
+                        "message": str(step_msg),
+                        "url": kwargs.get("current_post_url") or self.data.get("current_post_url") or "",
+                    }
+                )
+                self.data["live_steps"] = steps[-60:]
+
+    def clear_steps(self) -> None:
+        with self._lock:
+            self.data["live_steps"] = []
+            self.data["posts_checked"] = 0
+            self.data["comments_checked"] = 0
 
     def snapshot(self) -> Dict[str, Any]:
         with self._lock:
-            return dict(self.data)
+            snap = dict(self.data)
+            snap["live_steps"] = list(self.data.get("live_steps") or [])
+            return snap
 
 
 pipeline_state = LivePipelineState()
@@ -57,38 +84,44 @@ pipeline_state = LivePipelineState()
 def run_parallel_pipeline(
     target_sources: List[str],
     dry_run: bool = False,
-    mode: str = "incremental",
-    max_items_per_source: int = 10,
-    analyze_limit: int = 30,
+    mode: str = "historical",
+    days_back: int = 10,
+    max_items_per_source: int = 300,
+    analyze_limit: int = 200,
     use_prefilter: bool = True,
     use_cache: bool = True,
     batch_size: int = 1,
 ) -> Dict[str, Any]:
-    """Run RSS, YouTube, and Telegram collectors IN PARALLEL (fault-isolated), then run sequential 4 GB VRAM AI analysis."""
+    """Run enabled collectors in parallel, then run sequential 4 GB VRAM AI analysis with live step-by-step progress."""
     t_total = time.perf_counter()
+    pipeline_state.clear_steps()
     pipeline_state.update(
         running=True,
         phase="collecting",
         started_at=_utc_now_iso(),
         finished_at=None,
+        days_back=days_back,
         current_source=", ".join(target_sources),
         current_channel=None,
+        current_post_id=None,
+        current_post_date=None,
         current_post_url=None,
+        current_comment_link=None,
         current_ai_task=None,
         error=None,
+        step_message=f"Skanerlash boshlandi (oxirgi {days_back} kunlik, eng oxirgi postdan yuqoriga qarab)...",
     )
 
     def _on_collect_progress(info: Dict[str, Any]) -> None:
-        pipeline_state.update(
-            current_source=info.get("current_source"),
-            current_channel=info.get("current_channel"),
-            current_post_url=info.get("current_post_url"),
-        )
+        filtered = {k: v for k, v in info.items() if v is not None}
+        if filtered:
+            pipeline_state.update(**filtered)
 
     def _on_ai_progress(info: Dict[str, Any]) -> None:
         pipeline_state.update(
             current_ai_task=info.get("current_ai_task"),
             analysis_speed_cpm=info.get("analysis_speed_cpm", 0.0),
+            step_message=f"AI tahlil: {info.get('current_ai_task')} ({info.get('analysis_speed_cpm', 0)} izoh/min)",
         )
 
     by_source: Dict[str, Any] = {}
@@ -119,9 +152,11 @@ def run_parallel_pipeline(
             if "telegram" in target_sources:
                 tasks["telegram"] = pool.submit(
                     collect_telegram,
-                    posts_per_channel=5,
+                    posts_per_channel=100,
                     max_items_per_source=max_items_per_source,
                     mode=mode,
+                    days_back=days_back,
+                    include_replies=True,
                     dry_run=dry_run,
                     interactive_auth=False,
                     progress_callback=_on_collect_progress,

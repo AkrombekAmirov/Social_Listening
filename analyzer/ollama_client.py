@@ -653,57 +653,61 @@ def _process_comment_batch(
     analyzed_items: List[Dict[str, Any]] = []
     t_batch0 = time.perf_counter()
 
-    texts = [item["text"] for item in comments]
-    results = analyze_comments_batch_llm(
-        texts,
-        use_ollama=ollama_ready,
-        prompt_version=active_prompt,
-        vram_profile=vram_profile,
-        use_prefilter=use_prefilter,
-        use_cache=use_cache,
-        batch_size=batch_size,
-    )
-
-    for item, result in zip(comments, results):
-        update_comment_analysis(
-            comment_id=item["id"],
-            sentiment=result["sentiment"],
-            urgency=result["urgency"],
-            category=result["category"],
-            intent_type=result.get("intent_type"),
-            region=result["region"],
-            summary_uz=result["summary_uz"],
-            analysis_source=result.get("analysis_source", "ollama"),
-            evidence_quote=result.get("evidence_quote"),
-            confidence=result.get("confidence"),
-            model_name=result.get("model_name"),
-            prompt_version=result.get("prompt_version"),
-            latency_ms=result.get("latency_ms"),
-            is_prefiltered=bool(result.get("is_prefiltered", False)),
-            cache_hit=bool(result.get("cache_hit", False)),
+    # Stream-save chunk by chunk (every 1 comment when batch_size=1) so Dashboard sees live updates immediately
+    chunk_step = max(1, min(int(batch_size), 3))
+    for start in range(0, len(comments), chunk_step):
+        sub_comments = comments[start : start + chunk_step]
+        sub_texts = [item["text"] for item in sub_comments]
+        sub_results = analyze_comments_batch_llm(
+            sub_texts,
+            use_ollama=ollama_ready,
+            prompt_version=active_prompt,
+            vram_profile=vram_profile,
+            use_prefilter=use_prefilter,
+            use_cache=use_cache,
+            batch_size=chunk_step,
         )
-        processed += 1
-        src = result.get("analysis_source", "ollama")
-        if src == "ollama":
-            ollama_count += 1
-            latencies.append(float(result.get("latency_ms", 0.0)))
-        elif src in ("prefilter", "skipped_trivial"):
-            prefilter_count += 1
-        elif src == "cache":
-            cache_count += 1
-        else:
-            fallback_count += 1
 
-        analyzed_items.append({"comment_id": item["id"], **result})
-        if progress_callback:
-            elapsed = max(0.01, time.perf_counter() - t_batch0)
-            progress_callback(
-                {
-                    "current_ai_task": f"Comment #{item['id']} ({src})",
-                    "analyzed_so_far": processed,
-                    "analysis_speed_cpm": round((processed / elapsed) * 60.0, 1),
-                }
+        for item, result in zip(sub_comments, sub_results):
+            update_comment_analysis(
+                comment_id=item["id"],
+                sentiment=result["sentiment"],
+                urgency=result["urgency"],
+                category=result["category"],
+                intent_type=result.get("intent_type"),
+                region=result["region"],
+                summary_uz=result["summary_uz"],
+                analysis_source=result.get("analysis_source", "ollama"),
+                evidence_quote=result.get("evidence_quote"),
+                confidence=result.get("confidence"),
+                model_name=result.get("model_name"),
+                prompt_version=result.get("prompt_version"),
+                latency_ms=result.get("latency_ms"),
+                is_prefiltered=bool(result.get("is_prefiltered", False)),
+                cache_hit=bool(result.get("cache_hit", False)),
             )
+            processed += 1
+            src = result.get("analysis_source", "ollama")
+            if src == "ollama":
+                ollama_count += 1
+                latencies.append(float(result.get("latency_ms", 0.0)))
+            elif src in ("prefilter", "skipped_trivial"):
+                prefilter_count += 1
+            elif src == "cache":
+                cache_count += 1
+            else:
+                fallback_count += 1
+
+            analyzed_items.append({"comment_id": item["id"], **result})
+            if progress_callback:
+                elapsed = max(0.01, time.perf_counter() - t_batch0)
+                progress_callback(
+                    {
+                        "current_ai_task": f"Izoh #{item['id']} -> {result['sentiment']}/{result['urgency']} ({src})",
+                        "analyzed_so_far": processed,
+                        "analysis_speed_cpm": round((processed / elapsed) * 60.0, 1),
+                    }
+                )
 
     total_sec = max(0.01, time.perf_counter() - t_batch0)
     avg_latency_ms = round(sum(latencies) / len(latencies), 2) if latencies else 0.0
