@@ -113,6 +113,8 @@ def api_health() -> Dict[str, Any]:
         "active_model": settings.ollama_model,
         "prompt_version": settings.prompt_version,
         "gpu_processor": ollama.get("gpu_processor", "unavailable"),
+        "vram_profile": ollama.get("vram_profile", settings.ollama_num_ctx_profile),
+        "last_latency_ms": ollama.get("last_latency_ms"),
         "ollama": ollama,
         "scan": scan_state,
     }
@@ -123,6 +125,8 @@ def api_health() -> Dict[str, Any]:
         active_model=payload["active_model"],
         prompt_version=payload["prompt_version"],
         gpu_processor=payload["gpu_processor"],
+        vram_profile=payload["vram_profile"],
+        last_latency_ms=payload["last_latency_ms"],
     )
     return payload
 

@@ -52,9 +52,15 @@ class Settings:
     # Local AI (Ollama) - tuned for 4 GB VRAM GPUs (RTX 3050 Ti)
     ollama_base_url: str = field(default_factory=lambda: _clean_env("OLLAMA_BASE_URL", "http://127.0.0.1:11434"))
     ollama_model: str = field(default_factory=lambda: _clean_env("OLLAMA_MODEL", "qwen2.5:3b"))
-    ollama_timeout: int = field(default_factory=lambda: _clean_int_env("OLLAMA_TIMEOUT", 45))
+    ollama_timeout: int = field(default_factory=lambda: _clean_int_env("OLLAMA_TIMEOUT", 120))
+    ollama_connect_timeout: int = field(default_factory=lambda: _clean_int_env("OLLAMA_CONNECT_TIMEOUT", 10))
     ollama_retries: int = field(default_factory=lambda: _clean_int_env("OLLAMA_RETRIES", 2))
-    prompt_version: str = field(default_factory=lambda: _clean_env("PROMPT_VERSION", "sentiment_v1"))
+    ollama_num_ctx_profile: str = field(default_factory=lambda: _clean_env("OLLAMA_NUM_CTX_PROFILE", "balanced"))
+    ollama_num_gpu: int = field(default_factory=lambda: _clean_int_env("OLLAMA_NUM_GPU", 99))
+    ollama_num_batch: int = field(default_factory=lambda: _clean_int_env("OLLAMA_NUM_BATCH", 256))
+    ollama_flash_attention: int = field(default_factory=lambda: _clean_int_env("OLLAMA_FLASH_ATTENTION", 1))
+    ollama_kv_cache_type: str = field(default_factory=lambda: _clean_env("OLLAMA_KV_CACHE_TYPE", "q8_0"))
+    prompt_version: str = field(default_factory=lambda: _clean_env("PROMPT_VERSION", "sentiment_v2"))
     max_comment_chars: int = field(default_factory=lambda: _clean_int_env("MAX_COMMENT_CHARS", 800))
 
     # Database

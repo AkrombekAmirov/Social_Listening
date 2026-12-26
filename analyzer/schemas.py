@@ -4,7 +4,7 @@ from __future__ import annotations
 
 from typing import Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 SentimentType = Literal["negative", "neutral", "positive"]
 UrgencyType = Literal["high", "medium", "low"]
@@ -77,3 +77,10 @@ class CommentAnalysis(BaseModel):
         if num > 1.0 and num <= 100.0:
             num = num / 100.0
         return round(max(0.0, min(1.0, num)), 3)
+
+    @model_validator(mode="after")
+    def _enforce_urgency_guardrail(self) -> "CommentAnalysis":
+        """Positive gratitude or neutral informational queries are always low urgency."""
+        if self.sentiment in ("positive", "neutral") and self.category != "korrupsiya":
+            self.urgency = "low"
+        return self

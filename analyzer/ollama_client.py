@@ -1,7 +1,8 @@
-"""Local Ollama AI analyzer (4 GB VRAM GPU-first) with Pydantic v2 structured outputs, modular prompts, retry/backoff, and resilient fallback."""
+"""Local Ollama AI analyzer (4 GB VRAM GPU-first with auto-tuning) + Pydantic v2 structured outputs, modular prompts, retry/backoff, and safe reanalysis CLI."""
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 import re
@@ -16,20 +17,59 @@ from pydantic import ValidationError
 
 from analyzer.schemas import CommentAnalysis
 from config import BASE_DIR, settings
-from database import get_unanalyzed_comments, init_db, update_comment_analysis
+from database import (
+    get_comments_for_reanalysis,
+    get_unanalyzed_comments,
+    init_db,
+    update_comment_analysis,
+)
 from utils.logger import get_logger, log_event
 
 logger = get_logger("social_listening.analyzer")
 
 PROMPTS_DIR = BASE_DIR / "analyzer" / "prompts"
 
-# Mandatory 4 GB VRAM GPU-first options (NVIDIA RTX 3050 Ti Laptop)
-OLLAMA_GPU_OPTIONS: Dict[str, Any] = {
-    "num_gpu": 99,
-    "num_ctx": 2048,
-    "num_batch": 256,
-    "temperature": 0.1,
+# 4 GB VRAM profiles for NVIDIA RTX 3050 Ti Laptop
+VRAM_PROFILES: Dict[str, Dict[str, int]] = {
+    "safe_min": {"num_ctx": 1024, "num_batch": 128},
+    "balanced": {"num_ctx": 2048, "num_batch": 256},
+    "max_vram": {"num_ctx": 4096, "num_batch": 512},
 }
+
+# Step-down order when CPU offload or OOM/timeout is detected on 4 GB VRAM
+_PROFILE_STEP_DOWN = {
+    "max_vram": "balanced",
+    "balanced": "safe_min",
+    "safe_min": "safe_min",
+}
+
+# Runtime observability state
+_runtime_state: Dict[str, Any] = {
+    "active_vram_profile": settings.ollama_num_ctx_profile
+    if settings.ollama_num_ctx_profile in VRAM_PROFILES
+    else "balanced",
+    "last_latency_ms": None,
+}
+
+
+def build_ollama_options(vram_profile: Optional[str] = None) -> Tuple[Dict[str, Any], str]:
+    """Build GPU-first Ollama options for the selected 4 GB VRAM profile."""
+    profile_name = (vram_profile or _runtime_state["active_vram_profile"] or "balanced").strip().lower()
+    if profile_name not in VRAM_PROFILES:
+        profile_name = "balanced"
+    profile = VRAM_PROFILES[profile_name]
+    options: Dict[str, Any] = {
+        "num_gpu": settings.ollama_num_gpu,
+        "num_ctx": profile["num_ctx"],
+        "num_batch": profile["num_batch"],
+        "temperature": 0.1,
+    }
+    return options, profile_name
+
+
+# Keep backward-compatible constant for balanced default
+OLLAMA_GPU_OPTIONS: Dict[str, Any] = build_ollama_options("balanced")[0]
+
 
 # Region normalization map (Uzbek Latin, Cyrillic, Russian)
 REGION_PATTERNS: List[Tuple[str, Tuple[str, ...]]] = [
@@ -51,7 +91,7 @@ REGION_PATTERNS: List[Tuple[str, Tuple[str, ...]]] = [
 
 def load_system_prompt(prompt_version: Optional[str] = None) -> Tuple[str, str]:
     """Load modular prompt text from analyzer/prompts/<version>.txt."""
-    version = (prompt_version or settings.prompt_version or "sentiment_v1").strip()
+    version = (prompt_version or settings.prompt_version or "sentiment_v2").strip()
     prompt_path = PROMPTS_DIR / f"{version}.txt"
     if not prompt_path.exists():
         raise FileNotFoundError(f"Prompt file not found: {prompt_path}")
@@ -74,7 +114,6 @@ def _find_ollama_binary() -> Optional[str]:
 
 def get_ollama_gpu_processor() -> str:
     """Inspect active Ollama GPU offload ratio via /api/ps and safely fallback to `ollama ps` CLI."""
-    # 1. Try HTTP /api/ps first (fastest, no subprocess overhead)
     try:
         url = f"{settings.ollama_base_url.rstrip('/')}/api/ps"
         with httpx.Client(timeout=2.0) as client:
@@ -96,7 +135,6 @@ def get_ollama_gpu_processor() -> str:
     except Exception:
         pass
 
-    # 2. Safely parse `ollama ps` CLI output
     ollama_bin = _find_ollama_binary()
     if not ollama_bin:
         return "unavailable"
@@ -110,7 +148,6 @@ def get_ollama_gpu_processor() -> str:
         )
         lines = [ln.strip() for ln in (proc.stdout or "").splitlines() if ln.strip()]
         if len(lines) >= 2:
-            # Columns: NAME  ID  SIZE  PROCESSOR  CONTEXT  RUNNER  UNTIL
             m = re.search(r"(\d+%\s*(?:GPU|CPU)(?:/\d+%\s*(?:GPU|CPU))?)", lines[1], flags=re.IGNORECASE)
             if m:
                 return m.group(1)
@@ -118,6 +155,19 @@ def get_ollama_gpu_processor() -> str:
         return "idle (no model loaded)"
     except Exception:
         return "unavailable"
+
+
+def is_full_gpu(gpu_processor: str) -> bool:
+    """Return True if processor string indicates 100% GPU offload (no CPU spillover)."""
+    low = (gpu_processor or "").lower()
+    return "100% gpu" in low and "cpu" not in low
+
+
+def get_runtime_telemetry() -> Dict[str, Any]:
+    return {
+        "active_vram_profile": _runtime_state["active_vram_profile"],
+        "last_latency_ms": _runtime_state["last_latency_ms"],
+    }
 
 
 def check_ollama_status() -> Dict[str, Any]:
@@ -142,6 +192,8 @@ def check_ollama_status() -> Dict[str, Any]:
                 "model_ready": has_model,
                 "installed_models": models,
                 "gpu_processor": gpu_processor,
+                "vram_profile": _runtime_state["active_vram_profile"],
+                "last_latency_ms": _runtime_state["last_latency_ms"],
                 "prompt_version": settings.prompt_version,
                 "error": None if has_model else f"Model '{settings.ollama_model}' topilmadi. `ollama pull {settings.ollama_model}` bajaring.",
             }
@@ -154,6 +206,8 @@ def check_ollama_status() -> Dict[str, Any]:
             "model_ready": False,
             "installed_models": [],
             "gpu_processor": gpu_processor,
+            "vram_profile": _runtime_state["active_vram_profile"],
+            "last_latency_ms": _runtime_state["last_latency_ms"],
             "prompt_version": settings.prompt_version,
             "error": str(exc),
         }
@@ -206,7 +260,6 @@ def _fallback_analyze(text: str, prompt_version: str, latency_ms: float) -> Dict
     low = text.lower()
     region = _detect_region(text)
 
-    # Category classification & grounding keyword hints
     if any(k in low for k in ("pora", "korrup", "pul yig", "noqonuniy pul", "взятк", "корруп", "побор")):
         category = "korrupsiya"
         kw_hints = ("pora", "korrup", "pul yig", "noqonuniy", "взятк", "корруп", "побор")
@@ -322,14 +375,16 @@ def analyze_comment(
     content_title: str = "",
     use_ollama: bool = True,
     prompt_version: Optional[str] = None,
+    vram_profile: Optional[str] = None,
 ) -> Dict[str, Any]:
-    """Analyze a single comment sequentially with Ollama (retry/backoff + Pydantic v2), falling back safely."""
+    """Analyze a single comment sequentially with Ollama (cold-start 120s timeout, VRAM auto-tuning, retry/backoff + Pydantic v2)."""
     t0 = time.perf_counter()
     truncated_text = _truncate_comment(text)
     system_prompt, active_prompt_version = load_system_prompt(prompt_version)
 
     if not use_ollama:
         elapsed_ms = (time.perf_counter() - t0) * 1000.0
+        _runtime_state["last_latency_ms"] = round(elapsed_ms, 2)
         result = _fallback_analyze(truncated_text, active_prompt_version, elapsed_ms)
         log_event(
             logger,
@@ -350,38 +405,63 @@ def analyze_comment(
         if content_title
         else f"Izoh: {truncated_text}"
     )
-    payload = {
-        "model": settings.ollama_model,
-        "stream": False,
-        "format": "json",
-        "options": OLLAMA_GPU_OPTIONS,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": user_content},
-        ],
-    }
+
+    options, active_profile = build_ollama_options(vram_profile)
+    timeout_cfg = httpx.Timeout(
+        connect=float(settings.ollama_connect_timeout),
+        read=float(settings.ollama_timeout),
+        write=15.0,
+        pool=10.0,
+    )
 
     url = f"{settings.ollama_base_url.rstrip('/')}/api/chat"
     last_error: Optional[Exception] = None
     max_attempts = max(1, settings.ollama_retries + 1)
 
     for attempt in range(1, max_attempts + 1):
+        payload = {
+            "model": settings.ollama_model,
+            "stream": False,
+            "format": CommentAnalysis.model_json_schema(),
+            "options": options,
+            "messages": [
+                {"role": "system", "content": system_prompt},
+                {"role": "user", "content": user_content},
+            ],
+        }
         try:
-            with httpx.Client(timeout=settings.ollama_timeout) as client:
+            with httpx.Client(timeout=timeout_cfg) as client:
                 resp = client.post(url, json=payload)
                 resp.raise_for_status()
                 raw_content = resp.json().get("message", {}).get("content", "")
                 parsed = _extract_json_block(raw_content)
 
-                # Fill missing region/quote safely before strict Pydantic validation
                 if not parsed.get("region"):
                     parsed["region"] = _detect_region(truncated_text)
-                if not parsed.get("evidence_quote"):
+                # Verbatim grounding guardrail: ensure evidence_quote exists in original comment
+                raw_quote = str(parsed.get("evidence_quote") or "").strip()
+                norm_text = " ".join(truncated_text.lower().split())
+                norm_quote = " ".join(raw_quote.lower().split())
+                if not norm_quote or len(norm_quote) < 6 or norm_quote not in norm_text:
                     parsed["evidence_quote"] = _extract_evidence_quote(truncated_text, ())
 
                 validated = CommentAnalysis.model_validate(parsed)
                 elapsed_ms = (time.perf_counter() - t0) * 1000.0
                 gpu_proc = get_ollama_gpu_processor()
+                _runtime_state["last_latency_ms"] = round(elapsed_ms, 2)
+
+                # 4 GB VRAM auto-tuning guard: step down num_ctx if CPU spillover detected
+                if "cpu" in gpu_proc.lower() and active_profile != "safe_min":
+                    next_profile = _PROFILE_STEP_DOWN[active_profile]
+                    _runtime_state["active_vram_profile"] = next_profile
+                    log_event(
+                        logger,
+                        "CPU spillover detected on 4 GB VRAM; stepping down VRAM profile",
+                        level="warning",
+                        previous_profile=active_profile,
+                        new_profile=next_profile,
+                        gpu_processor=gpu_proc,
+                    )
 
                 out = validated.model_dump()
                 out.update(
@@ -391,6 +471,7 @@ def analyze_comment(
                         "prompt_version": active_prompt_version,
                         "latency_ms": round(elapsed_ms, 2),
                         "gpu_processor": gpu_proc,
+                        "vram_profile": active_profile,
                     }
                 )
                 log_event(
@@ -398,6 +479,7 @@ def analyze_comment(
                     "Comment analyzed via Ollama",
                     model=settings.ollama_model,
                     prompt_version=active_prompt_version,
+                    vram_profile=active_profile,
                     analysis_source="ollama",
                     latency_ms=out["latency_ms"],
                     gpu_processor=gpu_proc,
@@ -409,6 +491,17 @@ def analyze_comment(
                 return out
         except (httpx.HTTPError, json.JSONDecodeError, ValidationError, ValueError) as exc:
             last_error = exc
+            # If max_vram failed (e.g. batch 512 / ctx 4096 timeout or OOM), step down to balanced
+            if active_profile == "max_vram":
+                active_profile = "balanced"
+                options, active_profile = build_ollama_options("balanced")
+                _runtime_state["active_vram_profile"] = "balanced"
+                log_event(
+                    logger,
+                    "max_vram profile failed; auto-stepping down to balanced (2048/256)",
+                    level="warning",
+                    error=str(exc),
+                )
             if attempt < max_attempts:
                 backoff = 0.5 * attempt
                 log_event(
@@ -417,28 +510,33 @@ def analyze_comment(
                     level="warning",
                     attempt=attempt,
                     backoff_sec=backoff,
+                    vram_profile=active_profile,
                     error=str(exc),
                 )
                 time.sleep(backoff)
 
     elapsed_ms = (time.perf_counter() - t0) * 1000.0
+    _runtime_state["last_latency_ms"] = round(elapsed_ms, 2)
     log_event(
         logger,
         "Ollama failed after retries; switching to fallback",
         level="warning",
         model=settings.ollama_model,
+        vram_profile=active_profile,
         error=str(last_error),
         latency_ms=round(elapsed_ms, 2),
     )
     return _fallback_analyze(truncated_text, active_prompt_version, elapsed_ms)
 
 
-def analyze_pending_comments(limit: int = 50) -> Dict[str, Any]:
-    """Process unanalyzed comments (is_analyzed=0) sequentially (concurrency=1) and update SQLite."""
-    init_db()
-    pending = get_unanalyzed_comments(limit=limit)
+def _process_comment_batch(
+    comments: List[Dict[str, Any]],
+    prompt_version: Optional[str] = None,
+    vram_profile: Optional[str] = None,
+) -> Dict[str, Any]:
     status = check_ollama_status()
     ollama_ready = bool(status.get("available") and status.get("model_ready"))
+    active_prompt = prompt_version or settings.prompt_version
 
     if not ollama_ready:
         log_event(
@@ -455,11 +553,13 @@ def analyze_pending_comments(limit: int = 50) -> Dict[str, Any]:
     fallback_count = 0
     latencies: List[float] = []
 
-    for item in pending:
+    for item in comments:
         result = analyze_comment(
             item["text"],
             content_title=item.get("content_title", ""),
             use_ollama=ollama_ready,
+            prompt_version=active_prompt,
+            vram_profile=vram_profile,
         )
         update_comment_analysis(
             comment_id=item["id"],
@@ -489,12 +589,80 @@ def analyze_pending_comments(limit: int = 50) -> Dict[str, Any]:
         "fallback_analyzed": fallback_count,
         "avg_latency_ms": avg_latency_ms,
         "gpu_processor": get_ollama_gpu_processor(),
-        "prompt_version": settings.prompt_version,
+        "vram_profile": _runtime_state["active_vram_profile"],
+        "prompt_version": active_prompt,
     }
     log_event(logger, "Batch analysis completed", **summary)
     return summary
 
 
-if __name__ == "__main__":
+def analyze_pending_comments(
+    limit: int = 50,
+    prompt_version: Optional[str] = None,
+    vram_profile: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Process unanalyzed comments (is_analyzed=0) sequentially (concurrency=1) and update SQLite."""
+    init_db()
+    pending = get_unanalyzed_comments(limit=limit)
+    return _process_comment_batch(pending, prompt_version=prompt_version, vram_profile=vram_profile)
+
+
+def reanalyze_comments(
+    mode: str = "fallback",
+    limit: int = 100,
+    prompt_version: Optional[str] = None,
+    vram_profile: Optional[str] = None,
+) -> Dict[str, Any]:
+    """Safely reanalyze fallback or outdated-prompt comments in SQLite sequentially (concurrency=1)."""
+    init_db()
+    active_prompt = prompt_version or settings.prompt_version
+    targets = get_comments_for_reanalysis(
+        mode=mode,
+        target_prompt_version=active_prompt,
+        limit=limit,
+    )
+    return _process_comment_batch(targets, prompt_version=active_prompt, vram_profile=vram_profile)
+
+
+def _cli() -> None:
+    parser = argparse.ArgumentParser(description="Ollama AI Analyzer & Safe Reanalysis CLI")
+    parser.add_argument(
+        "--reanalyze",
+        choices=["fallback", "outdated_prompt", "all"],
+        default=None,
+        help="Reanalyze existing DB records sequentially without deleting rows.",
+    )
+    parser.add_argument("--limit", type=int, default=50, help="Max comments to process.")
+    parser.add_argument("--prompt-version", default=None, help="Prompt version (e.g. sentiment_v2).")
+    parser.add_argument(
+        "--vram-profile",
+        choices=["balanced", "max_vram", "safe_min"],
+        default=None,
+        help="4 GB VRAM profile.",
+    )
+    args = parser.parse_args()
+
     print("Ollama status:", check_ollama_status())
-    print("Analysis run:", analyze_pending_comments(limit=50))
+    if args.reanalyze:
+        print(
+            f"Reanalyzing ({args.reanalyze}) ->",
+            reanalyze_comments(
+                mode=args.reanalyze,
+                limit=args.limit,
+                prompt_version=args.prompt_version,
+                vram_profile=args.vram_profile,
+            ),
+        )
+    else:
+        print(
+            "Pending analysis ->",
+            analyze_pending_comments(
+                limit=args.limit,
+                prompt_version=args.prompt_version,
+                vram_profile=args.vram_profile,
+            ),
+        )
+
+
+if __name__ == "__main__":
+    _cli()

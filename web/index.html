@@ -315,7 +315,10 @@
             <div>
               <div class="flex flex-wrap items-center justify-between gap-2 text-xs text-slate-500 mb-1.5">
                 <span class="font-semibold text-slate-700" id="modalAuthor"></span>
-                <span id="modalModelPromptBadge" class="text-[11px] font-mono px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200"></span>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <span id="modalLatencyBadge" class="text-[11px] font-mono px-2 py-0.5 rounded bg-slate-100 text-slate-600 border border-slate-200"></span>
+                  <span id="modalModelPromptBadge" class="text-[11px] font-mono px-2 py-0.5 rounded bg-slate-100 text-slate-700 border border-slate-200"></span>
+                </div>
               </div>
               <div class="rounded-xl bg-slate-50 border border-slate-200 p-3.5 text-sm text-slate-800 leading-relaxed max-h-44 overflow-y-auto whitespace-pre-wrap" id="modalCommentText"></div>
             </div>
@@ -427,19 +430,21 @@
       document.getElementById("kpiToday").textContent = data.today_comments || 0;
       document.getElementById("kpiPositiveSub").textContent = `Ijobiy fikrlar: ${pos}`;
 
-      // Ollama status indicator
+      // Ollama status indicator (with prompt_version & GPU processor)
       const ollama = data.ollama || {};
       const dot = document.getElementById("ollamaDot");
       const txt = document.getElementById("ollamaStatusText");
+      const pv = ollama.prompt_version || "sentiment_v2";
+      const gpu = ollama.gpu_processor && ollama.gpu_processor !== "unavailable" ? ` • ${ollama.gpu_processor}` : "";
       if (ollama.available && ollama.model_ready) {
         dot.className = "w-2 h-2 rounded-full bg-emerald-400";
-        txt.textContent = `Ollama: ${ollama.configured_model} (Faol)`;
+        txt.textContent = `Ollama: ${ollama.configured_model} (${pv}${gpu})`;
       } else if (ollama.available) {
         dot.className = "w-2 h-2 rounded-full bg-amber-400";
-        txt.textContent = `Ollama faol (${ollama.configured_model} yuklanmagan)`;
+        txt.textContent = `Ollama faol (${ollama.configured_model} yuklanmagan • ${pv})`;
       } else {
         dot.className = "w-2 h-2 rounded-full bg-amber-400";
-        txt.textContent = "Ollama oflayn (Zaxira rejim)";
+        txt.textContent = `Ollama oflayn (Zaxira • ${pv})`;
       }
 
       // Region pills
@@ -629,8 +634,15 @@
       }
 
       const modelLabel = item.model_name || (item.analysis_source === "ollama" ? "qwen2.5:3b" : "fallback-rules");
-      const promptLabel = item.prompt_version || "sentiment_v1";
+      const promptLabel = item.prompt_version || "sentiment_v2";
       document.getElementById("modalModelPromptBadge").textContent = `${modelLabel} • ${promptLabel}`;
+      const latencyBadge = document.getElementById("modalLatencyBadge");
+      if (typeof item.latency_ms === "number" && !Number.isNaN(item.latency_ms)) {
+        latencyBadge.textContent = `${Math.round(item.latency_ms)} ms`;
+        latencyBadge.classList.remove("hidden");
+      } else {
+        latencyBadge.classList.add("hidden");
+      }
 
       const catLabel = CATEGORY_LABELS[item.category] || item.category || "Boshqa";
       const regionBadge = item.region

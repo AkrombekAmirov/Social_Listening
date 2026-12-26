@@ -213,6 +213,39 @@ def insert_comment(
         return cur.lastrowid if cur.rowcount > 0 else None
 
 
+def get_comments_for_reanalysis(
+    mode: str = "fallback",
+    target_prompt_version: Optional[str] = None,
+    limit: int = 100,
+    db_path: Optional[str] = None,
+) -> List[Dict[str, Any]]:
+    """Select comments eligible for safe sequential reanalysis without deleting any rows."""
+    if mode == "fallback":
+        where_sql = "WHERE c.model_name = 'fallback-rules' OR c.analysis_source = 'fallback' OR c.is_analyzed = 0"
+        params: List[Any] = [limit]
+    elif mode == "outdated_prompt" and target_prompt_version:
+        where_sql = "WHERE c.model_name = 'fallback-rules' OR c.prompt_version IS NULL OR c.prompt_version != ?"
+        params = [target_prompt_version, limit]
+    else:
+        where_sql = ""
+        params = [limit]
+
+    with get_connection(db_path) as conn:
+        rows = conn.execute(
+            f"""
+            SELECT c.id, c.text, c.author, c.published_at,
+                   ct.title AS content_title, ct.platform
+            FROM comments c
+            JOIN contents ct ON ct.id = c.content_id
+            {where_sql}
+            ORDER BY c.id ASC
+            LIMIT ?
+            """,
+            params,
+        ).fetchall()
+        return [dict(r) for r in rows]
+
+
 def get_unanalyzed_comments(limit: int = 50, db_path: Optional[str] = None) -> List[Dict[str, Any]]:
     with get_connection(db_path) as conn:
         rows = conn.execute(
