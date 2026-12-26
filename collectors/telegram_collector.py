@@ -59,9 +59,10 @@ def _sender_name(sender: Any) -> str:
 
 async def _collect_telegram_async(
     channels: Optional[List[str]] = None,
-    posts_per_channel: int = 10,
-    max_items_per_source: int = 20,
+    posts_per_channel: int = 15,
+    max_items_per_source: int = 50,
     mode: str = "incremental",  # "incremental" | "historical"
+    include_replies: bool = True,
     dry_run: bool = False,
     interactive_auth: bool = False,
     progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
@@ -249,6 +250,7 @@ async def _collect_telegram_async(
                             embed_url=f"https://t.me/{clean_user}/{msg.id}?embed=1",
                             published_at=pub_iso,
                             source_id=source_id,
+                            body_text=msg.message.strip(),
                         )
                     )
 
@@ -264,6 +266,9 @@ async def _collect_telegram_async(
                                     "content_id": content_id,
                                     "external_id": f"tg_grp_{clean_user}_{msg.id}",
                                     "parent_comment_id": reply_to_id,
+                                    "parent_post_id": f"{clean_user}_{msg.id}",
+                                    "thread_id": reply_to_id or str(msg.id),
+                                    "permalink": post_url,
                                     "author": _sender_name(sender),
                                     "text": msg.message,
                                     "published_at": pub_iso,
@@ -272,8 +277,8 @@ async def _collect_telegram_async(
                             )
                         continue
 
-                    # For broadcast channels, collect linked discussion comments
-                    if getattr(msg, "replies", None) and msg.replies.comments:
+                    # For broadcast channels, collect linked discussion comments when include_replies=True
+                    if include_replies and getattr(msg, "replies", None) and msg.replies.comments:
                         remaining = max(1, ch_cap - ch_comments)
                         try:
                             async for reply in client.iter_messages(entity, reply_to=msg.id, limit=remaining):
@@ -285,6 +290,11 @@ async def _collect_telegram_async(
                                     if getattr(reply, "reply_to", None) and getattr(reply.reply_to, "reply_to_msg_id", None)
                                     else str(msg.id)
                                 )
+                                reply_permalink = (
+                                    f"https://t.me/{clean_user}/{msg.id}?comment={reply.id}"
+                                    if getattr(reply, "id", None)
+                                    else post_url
+                                )
                                 fetched += 1
                                 comments_seen += 1
                                 ch_comments += 1
@@ -294,6 +304,9 @@ async def _collect_telegram_async(
                                             "content_id": content_id,
                                             "external_id": f"tg_{clean_user}_{msg.id}_{reply.id}",
                                             "parent_comment_id": r_parent,
+                                            "parent_post_id": f"{clean_user}_{msg.id}",
+                                            "thread_id": str(msg.id),
+                                            "permalink": reply_permalink,
                                             "author": _sender_name(sender),
                                             "text": reply.message,
                                             "published_at": _msg_iso(reply.date) or pub_iso,
@@ -353,7 +366,14 @@ async def _collect_telegram_async(
                 wait_sec = min(int(fw.seconds) + 1, MAX_FLOOD_WAIT_SLEEP)
                 msg = f"Telegram FloodWaitError on @{clean_user}: sleeping {wait_sec}s"
                 errors.append(msg)
-                log_event(logger, msg, level="warning", channel=clean_user, wait_seconds=wait_sec)
+                log_event(
+                    logger,
+                    msg,
+                    level="warning",
+                    channel=clean_user,
+                    wait_seconds=wait_sec,
+                    phone=mask_secret(settings.telegram_phone, 4, 2),
+                )
                 if not dry_run:
                     upsert_checkpoint(source_key, "telegram", scan_status="rate_limited", username=clean_user, increment_error=True)
                 await asyncio.sleep(wait_sec)
@@ -454,9 +474,10 @@ async def _run_live_monitor_async() -> None:
 
 def collect_telegram(
     channels: Optional[List[str]] = None,
-    posts_per_channel: int = 10,
-    max_items_per_source: int = 20,
+    posts_per_channel: int = 15,
+    max_items_per_source: int = 50,
     mode: str = "incremental",
+    include_replies: bool = True,
     dry_run: bool = False,
     interactive_auth: bool = False,
     progress_callback: Optional[Callable[[Dict[str, Any]], None]] = None,
@@ -471,6 +492,7 @@ def collect_telegram(
                 posts_per_channel=posts_per_channel,
                 max_items_per_source=max_items_per_source,
                 mode=mode,
+                include_replies=include_replies,
                 dry_run=dry_run,
                 interactive_auth=interactive_auth,
                 progress_callback=progress_callback,
@@ -482,20 +504,27 @@ def collect_telegram(
 
 def _cli() -> None:
     parser = argparse.ArgumentParser(description="Telegram Deep Read-Only Collection Engine")
+    parser.add_argument("--channel", default=None, help="Target channel username (e.g. @OTM_Minbari).")
+    parser.add_argument("--include-replies", action=argparse.BooleanOptionalAction, default=True, help="Collect discussion replies under posts (default: True).")
     parser.add_argument("--auth", action="store_true", help="1-time interactive Telethon sign-in.")
     parser.add_argument("--dry-run", action="store_true", help="Test connectivity without DB writes.")
     parser.add_argument("--mode", choices=["incremental", "historical"], default="incremental")
-    parser.add_argument("--max-items", type=int, default=15)
+    parser.add_argument("--max-items", type=int, default=50)
+    parser.add_argument("--posts-limit", type=int, default=15)
     parser.add_argument("--live", action="store_true", help="Start read-only event-based live monitor.")
     args = parser.parse_args()
 
     if args.live:
         asyncio.run(_run_live_monitor_async())
     else:
+        target_channels = [args.channel] if args.channel else None
         print(
             collect_telegram(
+                channels=target_channels,
+                posts_per_channel=args.posts_limit,
                 max_items_per_source=args.max_items,
                 mode=args.mode,
+                include_replies=args.include_replies,
                 dry_run=args.dry_run,
                 interactive_auth=args.auth,
             )

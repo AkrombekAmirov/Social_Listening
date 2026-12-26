@@ -27,17 +27,24 @@ TRIVIAL_NEUTRAL_PHRASES = {
     "+", "++", "+++", "1", "0", ".", "..", "...", "-", "—", "!", "!!", "!!!",
 }
 
-# Safety net: if ANY complaint/issue/question signal is present, ALWAYS send to LLM!
+# Safety net: if ANY complaint/issue/OTM/question signal is present, ALWAYS send to LLM!
 SUBSTANTIVE_GUARD_TOKENS = (
-    "?", "pora", "побор", "взят", "korrup", "корруп", "pul", "пул", "sovuq", "совуқ",
-    "холод", "isitish", "иситиш", "отопл", "yo'q", "йўқ", "нет ", "ishlamay", "ишламай",
-    "не работ", "qotib", "завис", "xato", "хато", "ошибк", "muammo", "муаммо", "проблем",
-    "kechik", "кечик", "задерж", "yetishmay", "етишмай", "не хват", "maosh", "маош",
-    "oylik", "ойлик", "зарплат", "darslik", "дарслик", "учебник", "maktab", "мактаб",
-    "школ", "emaktab", "kundalik", "qabul", "қабул", "imtihon", "имтиҳон", "экзамен",
-    "direktor", "директор", "vazir", "вазир", "yordam", "ёрдам", "помог", "срочно",
-    "zudlik", "зудлик", "shikoyat", "шикоят", "жалоб", "noroz", "нороз", "qimmat",
-    "қиммат", "singan", "синган", "ta'mir", "таъмир", "ремонт", "internet", "интернет",
+    "?", "pora", "побор", "взят", "korrup", "корруп", "tamagir", "тамагир", "pul", "пул",
+    "sovuq", "совуқ", "холод", "isitish", "иситиш", "отопл", "yo'q", "йўқ", "нет ",
+    "ishlamay", "ишламай", "не работ", "qotib", "завис", "xato", "хато", "ошибк",
+    "muammo", "муаммо", "проблем", "kechik", "кечик", "задерж", "yetishmay", "етишмай",
+    "не хват", "maosh", "маош", "oylik", "ойлик", "зарплат", "darslik", "дарслик",
+    "учебник", "maktab", "мактаб", "школ", "emaktab", "kundalik", "qabul", "қабул",
+    "imtihon", "имтиҳон", "экзамен", "direktor", "директор", "vazir", "вазир",
+    "yordam", "ёрдам", "помог", "срочно", "zudlik", "зудлик", "shikoyat", "шикоят",
+    "жалоб", "noroz", "нороз", "qimmat", "қиммат", "singan", "синган", "ta'mir",
+    "таъмир", "ремонт", "internet", "интернет",
+    # OTM (Higher Education) domain guard tokens
+    "kontrakt", "контракт", "grant", "грант", "stipendiya", "стипендия", "hemis", "хемис",
+    "ytt", "yotoqxona", "ётоқхона", "общежит", "otm", "отм", "talaba", "талаба",
+    "студент", "rektor", "ректор", "dekan", "декан", "sessiya", "сессия",
+    "kredit", "кредит", "modul", "модул", "perevod", "перевод", "diplom", "диплом",
+    "kvota", "квота", "dtm", "дтм", "uzbmb", "abituriyent", "абитуриент",
 )
 
 # Strip emojis, punctuation, whitespace to inspect remaining alphanumeric core
@@ -127,7 +134,7 @@ def _build_trivial_result(
     out = validated.model_dump()
     out.update(
         {
-            "analysis_source": "prefilter",
+            "analysis_source": "skipped_trivial",
             "model_name": "trivial-prefilter",
             "prompt_version": prompt_version,
             "latency_ms": 0.05,

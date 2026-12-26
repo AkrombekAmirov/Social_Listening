@@ -14,7 +14,14 @@ from pydantic import BaseModel
 from analyzer.issue_clustering import cluster_issues
 from analyzer.ollama_client import check_ollama_status
 from config import load_sources_config, settings
-from database import get_issues_summary, get_stats, init_db, list_checkpoints, query_comments
+from database import (
+    get_channel_report,
+    get_issues_summary,
+    get_stats,
+    init_db,
+    list_checkpoints,
+    query_comments,
+)
 from pipeline.collector_runner import pipeline_state, run_parallel_pipeline
 from utils.logger import get_logger, log_event
 
@@ -167,9 +174,16 @@ def api_stats() -> Dict[str, Any]:
     return stats
 
 
+@app.get("/api/report/channel")
+def api_channel_report(channel: str = Query(default="OTM_Minbari", description="Telegram channel username")) -> Dict[str, Any]:
+    return get_channel_report(channel=channel)
+
+
 @app.get("/api/comments")
 def api_comments(
     platform: Optional[str] = Query(default=None, description="youtube | telegram | news"),
+    source: Optional[str] = Query(default=None, description="Alias for platform (e.g. telegram)"),
+    channel: Optional[str] = Query(default=None, description="Channel filter (e.g. OTM_Minbari)"),
     sentiment: Optional[str] = Query(default=None, description="positive | neutral | negative"),
     urgency: Optional[str] = Query(default=None, description="high | medium | low"),
     category: Optional[str] = Query(default=None),
@@ -178,8 +192,10 @@ def api_comments(
     limit: int = Query(default=100, ge=1, le=500),
     offset: int = Query(default=0, ge=0),
 ) -> Dict[str, Any]:
+    effective_platform = platform or source
     return query_comments(
-        platform=platform,
+        platform=effective_platform,
+        channel=channel,
         sentiment=sentiment,
         urgency=urgency,
         category=category,

@@ -168,6 +168,9 @@ MIGRATION_COLUMNS = {
     "content_hash": "TEXT",
     "intent_type": "TEXT",
     "parent_comment_id": "TEXT",
+    "parent_post_id": "TEXT",
+    "thread_id": "TEXT",
+    "permalink": "TEXT",
     "is_prefiltered": "INTEGER NOT NULL DEFAULT 0",
     "cache_hit": "INTEGER NOT NULL DEFAULT 0",
     "edited_at": "TEXT",
@@ -175,6 +178,7 @@ MIGRATION_COLUMNS = {
 
 CONTENTS_MIGRATION_COLUMNS = {
     "content_hash": "TEXT",
+    "body_text": "TEXT",
 }
 
 
@@ -283,14 +287,15 @@ def upsert_content(
     embed_url: Optional[str] = None,
     published_at: Optional[str] = None,
     source_id: Optional[int] = None,
+    body_text: Optional[str] = None,
     db_path: Optional[str] = None,
 ) -> int:
     c_hash = compute_content_hash(platform.lower(), url, title)
     with get_connection(db_path) as conn:
         conn.execute(
             """
-            INSERT INTO contents (source_id, platform, external_id, title, url, embed_url, published_at, content_hash)
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+            INSERT INTO contents (source_id, platform, external_id, title, url, embed_url, published_at, content_hash, body_text)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
             ON CONFLICT(platform, external_id)
             DO UPDATE SET
                 title = excluded.title,
@@ -298,9 +303,10 @@ def upsert_content(
                 embed_url = COALESCE(excluded.embed_url, contents.embed_url),
                 published_at = COALESCE(excluded.published_at, contents.published_at),
                 source_id = COALESCE(excluded.source_id, contents.source_id),
-                content_hash = COALESCE(excluded.content_hash, contents.content_hash)
+                content_hash = COALESCE(excluded.content_hash, contents.content_hash),
+                body_text = COALESCE(excluded.body_text, contents.body_text)
             """,
-            (source_id, platform.lower(), external_id, title, url, embed_url, published_at, c_hash),
+            (source_id, platform.lower(), external_id, title, url, embed_url, published_at, c_hash, body_text),
         )
         row = conn.execute(
             "SELECT id FROM contents WHERE platform = ? AND external_id = ?",
@@ -389,15 +395,18 @@ def insert_comments_batch(
             cur = conn.execute(
                 """
                 INSERT OR IGNORE INTO comments (
-                    content_id, external_id, parent_comment_id, author, text,
-                    published_at, edited_at, content_hash
+                    content_id, external_id, parent_comment_id, parent_post_id, thread_id, permalink,
+                    author, text, published_at, edited_at, content_hash
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 """,
                 (
                     content_id,
                     item.get("external_id"),
                     item.get("parent_comment_id"),
+                    item.get("parent_post_id"),
+                    item.get("thread_id"),
+                    item.get("permalink"),
                     item.get("author") or "Anonim",
                     text_clean,
                     item.get("published_at") or now_iso,
@@ -831,6 +840,7 @@ def get_stats(db_path: Optional[str] = None) -> Dict[str, Any]:
 
 def query_comments(
     platform: Optional[str] = None,
+    channel: Optional[str] = None,
     sentiment: Optional[str] = None,
     urgency: Optional[str] = None,
     category: Optional[str] = None,
@@ -846,6 +856,11 @@ def query_comments(
     if platform:
         clauses.append("ct.platform = ?")
         params.append(platform.lower())
+    if channel:
+        clean_ch = channel.lstrip("@").strip()
+        like_ch = f"%{clean_ch}%"
+        clauses.append("(LOWER(ct.external_id) LIKE LOWER(?) OR LOWER(ct.url) LIKE LOWER(?) OR LOWER(COALESCE(s.handle_or_url, '')) LIKE LOWER(?))")
+        params.extend([f"{clean_ch}_%", like_ch, like_ch])
     if sentiment:
         clauses.append("c.sentiment = ?")
         params.append(sentiment.lower())
@@ -871,6 +886,7 @@ def query_comments(
             SELECT COUNT(*) AS cnt
             FROM comments c
             JOIN contents ct ON ct.id = c.content_id
+            LEFT JOIN sources s ON s.id = ct.source_id
             {where_sql}
             """,
             params,
@@ -882,6 +898,9 @@ def query_comments(
                 c.id,
                 c.content_id,
                 c.parent_comment_id,
+                c.parent_post_id,
+                c.thread_id,
+                c.permalink,
                 c.author,
                 c.text,
                 c.published_at,
@@ -905,6 +924,7 @@ def query_comments(
                 ct.platform,
                 ct.external_id AS content_external_id,
                 ct.title AS content_title,
+                ct.body_text AS parent_post_text,
                 ct.url AS content_url,
                 ct.embed_url AS content_embed_url,
                 ct.published_at AS content_published_at,
@@ -927,4 +947,85 @@ def query_comments(
             "limit": limit,
             "offset": offset,
             "items": [dict(r) for r in rows],
+        }
+
+
+def get_channel_report(channel: str, db_path: Optional[str] = None) -> Dict[str, Any]:
+    """Generate focused analytics report for a specific Telegram channel (e.g. OTM_Minbari)."""
+    clean_ch = channel.lstrip("@").strip()
+    like_ch = f"%{clean_ch}%"
+    prefix_ch = f"{clean_ch}_%"
+    with get_connection(db_path) as conn:
+        posts_fetched = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt FROM contents ct
+            LEFT JOIN sources s ON s.id = ct.source_id
+            WHERE ct.platform = 'telegram'
+              AND (LOWER(ct.external_id) LIKE LOWER(?) OR LOWER(ct.url) LIKE LOWER(?) OR LOWER(COALESCE(s.handle_or_url, '')) LIKE LOWER(?))
+            """,
+            (prefix_ch, like_ch, like_ch),
+        ).fetchone()["cnt"]
+
+        comments_fetched = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt FROM comments c
+            JOIN contents ct ON ct.id = c.content_id
+            LEFT JOIN sources s ON s.id = ct.source_id
+            WHERE ct.platform = 'telegram'
+              AND (LOWER(ct.external_id) LIKE LOWER(?) OR LOWER(ct.url) LIKE LOWER(?) OR LOWER(COALESCE(s.handle_or_url, '')) LIKE LOWER(?))
+            """,
+            (prefix_ch, like_ch, like_ch),
+        ).fetchone()["cnt"]
+
+        signal_comments = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt FROM comments c
+            JOIN contents ct ON ct.id = c.content_id
+            LEFT JOIN sources s ON s.id = ct.source_id
+            WHERE ct.platform = 'telegram'
+              AND c.is_analyzed = 1 AND c.is_prefiltered = 0
+              AND (LOWER(ct.external_id) LIKE LOWER(?) OR LOWER(ct.url) LIKE LOWER(?) OR LOWER(COALESCE(s.handle_or_url, '')) LIKE LOWER(?))
+            """,
+            (prefix_ch, like_ch, like_ch),
+        ).fetchone()["cnt"]
+
+        high_urgency_count = conn.execute(
+            """
+            SELECT COUNT(*) AS cnt FROM comments c
+            JOIN contents ct ON ct.id = c.content_id
+            LEFT JOIN sources s ON s.id = ct.source_id
+            WHERE ct.platform = 'telegram'
+              AND c.urgency = 'high'
+              AND (LOWER(ct.external_id) LIKE LOWER(?) OR LOWER(ct.url) LIKE LOWER(?) OR LOWER(COALESCE(s.handle_or_url, '')) LIKE LOWER(?))
+            """,
+            (prefix_ch, like_ch, like_ch),
+        ).fetchone()["cnt"]
+
+        top_3_rows = conn.execute(
+            """
+            SELECT c.category, COUNT(*) AS cnt,
+                   SUM(CASE WHEN c.urgency = 'high' THEN 1 ELSE 0 END) AS high_cnt,
+                   MAX(c.summary_uz) AS sample_summary
+            FROM comments c
+            JOIN contents ct ON ct.id = c.content_id
+            LEFT JOIN sources s ON s.id = ct.source_id
+            WHERE ct.platform = 'telegram'
+              AND c.is_analyzed = 1 AND c.is_prefiltered = 0
+              AND (c.sentiment = 'negative' OR c.urgency = 'high')
+              AND (LOWER(ct.external_id) LIKE LOWER(?) OR LOWER(ct.url) LIKE LOWER(?) OR LOWER(COALESCE(s.handle_or_url, '')) LIKE LOWER(?))
+            GROUP BY c.category
+            ORDER BY high_cnt DESC, cnt DESC
+            LIMIT 3
+            """,
+            (prefix_ch, like_ch, like_ch),
+        ).fetchall()
+
+        return {
+            "channel": f"@{clean_ch}",
+            "posts_fetched": posts_fetched,
+            "comments_fetched": comments_fetched,
+            "signal_comments": signal_comments,
+            "skipped_trivial": max(0, comments_fetched - signal_comments),
+            "high_urgency_count": high_urgency_count,
+            "top_3_issues": [dict(r) for r in top_3_rows],
         }

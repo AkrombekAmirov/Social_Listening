@@ -68,6 +68,7 @@ def build_ollama_options(vram_profile: Optional[str] = None) -> Tuple[Dict[str, 
         "num_ctx": profile["num_ctx"],
         "num_batch": profile["num_batch"],
         "temperature": 0.1,
+        "repeat_penalty": 1.15,
         "num_predict": 280,
     }
     return options, profile_name
@@ -686,7 +687,7 @@ def _process_comment_batch(
         if src == "ollama":
             ollama_count += 1
             latencies.append(float(result.get("latency_ms", 0.0)))
-        elif src == "prefilter":
+        elif src in ("prefilter", "skipped_trivial"):
             prefilter_count += 1
         elif src == "cache":
             cache_count += 1

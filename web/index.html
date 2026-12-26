@@ -307,9 +307,10 @@
           <div id="modalNonVideoCard" class="hidden text-slate-100 p-6 rounded-xl bg-slate-900 border border-slate-800 space-y-4">
             <div class="text-xs uppercase tracking-wider text-blue-400 font-semibold" id="modalSourceLabel">Manba ma'lumoti</div>
             <p class="text-base font-medium leading-relaxed text-white" id="modalSourceTitle"></p>
-            <p class="text-xs text-slate-400">
-              Ushbu manba video-embed formatida emas. Asl post yoki maqolani to'liq ko'rish uchun quyidagi havoladan foydalaning.
-            </p>
+            <div id="modalParentPostBox" class="hidden rounded-lg bg-slate-950/80 border border-slate-700/80 p-3.5 max-h-48 overflow-y-auto">
+              <div class="text-[10px] uppercase tracking-wider text-slate-400 font-semibold mb-1">Asl post matni (Parent Post)</div>
+              <p id="modalParentPostText" class="text-xs text-slate-200 leading-relaxed whitespace-pre-wrap"></p>
+            </div>
             <a
               id="modalCardDirectLink"
               href="#"
@@ -317,7 +318,7 @@
               rel="noopener noreferrer"
               class="inline-flex items-center gap-2 px-4 py-2 rounded-lg bg-blue-600 hover:bg-blue-500 text-white text-xs font-semibold transition"
             >
-              Manbani yangi oynada ochish ↗
+              Permalink / Manbani ochish ↗
             </a>
           </div>
         </div>
@@ -552,13 +553,16 @@
 
     async function loadComments() {
       const params = new URLSearchParams();
+      const urlParams = new URLSearchParams(window.location.search);
       const platform = document.getElementById("platformFilter").value;
       const sentiment = document.getElementById("sentimentFilter").value;
       const urgency = document.getElementById("urgencyFilter").value;
       const category = document.getElementById("categoryFilter").value;
       const search = document.getElementById("searchInput").value.trim();
+      const channel = urlParams.get("channel") || "";
 
-      if (platform) params.set("platform", platform);
+      if (platform) params.set("source", platform);
+      if (channel) params.set("channel", channel);
       if (sentiment) params.set("sentiment", sentiment);
       if (urgency) params.set("urgency", urgency);
       if (category) params.set("category", category);
@@ -691,10 +695,14 @@
       `;
 
       const directLink = document.getElementById("modalDirectLink");
-      directLink.href = item.content_url || "#";
+      const bestLink = item.permalink || item.content_url || "#";
+      directLink.href = bestLink;
+      directLink.textContent = item.permalink ? "Izohga to'g'ridan-to'g'ri havola (Permalink) ↗" : "To'g'ridan-to'g'ri havola ↗";
 
       const videoWrapper = document.getElementById("modalVideoWrapper");
       const nonVideoCard = document.getElementById("modalNonVideoCard");
+      const parentPostBox = document.getElementById("modalParentPostBox");
+      const parentPostText = document.getElementById("modalParentPostText");
 
       if (item.platform === "youtube" && item.content_embed_url) {
         videoWrapper.classList.remove("hidden");
@@ -706,8 +714,14 @@
         modalYoutubeIframe.src = "";
         document.getElementById("modalSourceLabel").textContent =
           item.platform === "telegram" ? "Telegram kanali posti" : "Yangiliklar portali maqolasi";
-        document.getElementById("modalSourceTitle").textContent = item.content_title || item.content_url;
-        document.getElementById("modalCardDirectLink").href = item.content_url || "#";
+        document.getElementById("modalSourceTitle").textContent = item.content_title || bestLink;
+        document.getElementById("modalCardDirectLink").href = bestLink;
+        if (item.parent_post_text) {
+          parentPostText.textContent = item.parent_post_text;
+          parentPostBox.classList.remove("hidden");
+        } else {
+          parentPostBox.classList.add("hidden");
+        }
       }
 
       previewDialog.showModal();
