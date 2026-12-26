@@ -125,6 +125,27 @@
       </div>
     </section>
 
+    <!-- Live Pipeline Monitoring Strip -->
+    <section aria-label="Jonli monitoring" class="bg-slate-900 text-slate-100 rounded-2xl p-4 border border-slate-800 shadow-sm">
+      <div class="flex flex-col lg:flex-row lg:items-center lg:justify-between gap-3">
+        <div class="flex flex-wrap items-center gap-x-5 gap-y-2 text-xs">
+          <div class="flex items-center gap-2">
+            <span id="livePhaseDot" class="w-2.5 h-2.5 rounded-full bg-emerald-400"></span>
+            <span class="font-semibold text-white">Holat:</span>
+            <span id="livePhaseText" class="text-slate-300">Kutish (Idle)</span>
+          </div>
+          <div><span class="text-slate-400">Faol manbalar:</span> <b id="liveSources" class="text-white">0</b> <span class="text-slate-400">(<span id="liveChannels">0</span> kanal, <span id="liveGroups">0</span> guruh)</span></div>
+          <div><span class="text-slate-400">Yig'ish tezligi:</span> <b id="liveCollectSpeed" class="text-sky-400">0</b> <span class="text-slate-400">items/min</span></div>
+          <div><span class="text-slate-400">AI tezligi:</span> <b id="liveAiSpeed" class="text-emerald-400">0</b> <span class="text-slate-400">izoh/min</span></div>
+          <div><span class="text-slate-400">Tejalgan LLM:</span> <b id="liveLlmSaved" class="text-amber-300">0</b> <span class="text-slate-400">(prefilter+cache)</span></div>
+          <div><span class="text-slate-400">Navbatda (AI):</span> <b id="livePendingAi" class="text-white">0</b></div>
+        </div>
+        <div id="liveCurrentTask" class="text-[11px] font-mono text-slate-400 truncate max-w-md">
+          Joriy vazifa: —
+        </div>
+      </div>
+    </section>
+
     <!-- Charts Section -->
     <section aria-label="Tahliliy grafiklar" class="grid grid-cols-1 lg:grid-cols-12 gap-4">
       <div class="lg:col-span-4 bg-white rounded-2xl p-5 border border-slate-200 shadow-sm flex flex-col">
@@ -146,6 +167,20 @@
         <div class="relative h-60">
           <canvas id="categoryChart"></canvas>
         </div>
+      </div>
+    </section>
+
+    <!-- Top Issue Clusters (Advanced Issue Detection) -->
+    <section aria-label="Top muammolar klasterlari" class="bg-white rounded-2xl p-5 border border-slate-200 shadow-sm">
+      <div class="flex items-center justify-between mb-3">
+        <div>
+          <h2 class="text-sm font-semibold text-slate-900">Aniqlangan umumiy muammolar (Issue Clusters)</h2>
+          <p class="text-xs text-slate-500">O'xshash shikoyatlar avtomatik guruhlanadi (bitta manbadagi ko'p izohlar mustaqil dalil emas)</p>
+        </div>
+        <span id="issuesCountBadge" class="text-xs font-semibold px-2.5 py-1 rounded-full bg-slate-100 text-slate-700">0 ta klaster</span>
+      </div>
+      <div id="issuesGrid" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3">
+        <div class="text-xs text-slate-400">Klasterlar yuklanmoqda...</div>
       </div>
     </section>
 
@@ -708,11 +743,76 @@
       scanNotice.classList.add("hidden");
     });
 
+    async function loadLiveMetrics() {
+      try {
+        const resp = await fetch("/api/metrics/live");
+        const m = await resp.json();
+        document.getElementById("liveSources").textContent = m.active_sources ?? 0;
+        document.getElementById("liveChannels").textContent = m.active_channels ?? 0;
+        document.getElementById("liveGroups").textContent = m.active_groups ?? 0;
+        document.getElementById("liveCollectSpeed").textContent = m.collection_speed_ipm ?? 0;
+        document.getElementById("liveAiSpeed").textContent = m.analysis_speed_cpm ?? 0;
+        document.getElementById("liveLlmSaved").textContent = m.llm_calls_saved ?? 0;
+        document.getElementById("livePendingAi").textContent = m.pending_ai ?? 0;
+
+        const phaseDot = document.getElementById("livePhaseDot");
+        const phaseTxt = document.getElementById("livePhaseText");
+        if (m.running) {
+          phaseDot.className = "w-2.5 h-2.5 rounded-full bg-blue-400 animate-pulse";
+          phaseTxt.textContent = m.phase === "analyzing" ? "AI tahlil qilmoqda..." : "Ma'lumot yig'moqda...";
+        } else {
+          phaseDot.className = "w-2.5 h-2.5 rounded-full bg-emerald-400";
+          phaseTxt.textContent = m.phase === "done" ? "Yakunlandi" : "Tayyor (Idle)";
+        }
+        const taskLabel = m.current_ai_task || (m.current_channel ? `${m.current_source || ""}: ${m.current_channel}` : "—");
+        document.getElementById("liveCurrentTask").textContent = `Joriy vazifa: ${taskLabel}`;
+      } catch {}
+    }
+
+    async function loadIssues() {
+      try {
+        const resp = await fetch("/api/issues?limit=6");
+        const data = await resp.json();
+        const items = data.items || [];
+        document.getElementById("issuesCountBadge").textContent = `${data.total || 0} ta klaster`;
+        const grid = document.getElementById("issuesGrid");
+        if (!items.length) {
+          grid.innerHTML = '<div class="text-xs text-slate-400">Hozircha muammo klasterlari shakllanmagan.</div>';
+          return;
+        }
+        grid.innerHTML = items.map(iss => {
+          const catLabel = CATEGORY_LABELS[iss.category] || iss.category;
+          const multiBadge = iss.is_multi_source
+            ? '<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-emerald-100 text-emerald-800">Ko\'p manbali</span>'
+            : '<span class="px-2 py-0.5 rounded-full text-[10px] font-medium bg-slate-100 text-slate-600">Bitta manba</span>';
+          const urgentBadge = iss.high_urgency_count > 0
+            ? `<span class="px-2 py-0.5 rounded-full text-[10px] font-bold bg-amber-100 text-amber-800">⚡ ${iss.high_urgency_count} favqulodda</span>`
+            : "";
+          return `
+            <div class="rounded-xl border border-slate-200 p-3.5 bg-slate-50/70 flex flex-col justify-between gap-2">
+              <div>
+                <div class="flex flex-wrap items-center gap-1.5 mb-1.5">
+                  <span class="px-2 py-0.5 rounded text-[11px] font-semibold bg-blue-50 text-blue-700">${escapeHtml(catLabel)}</span>
+                  ${multiBadge}
+                  ${urgentBadge}
+                </div>
+                <p class="text-xs font-semibold text-slate-900 line-clamp-2">${escapeHtml(iss.title_uz)}</p>
+              </div>
+              <div class="flex items-center justify-between text-[11px] text-slate-500 pt-1.5 border-t border-slate-200/70">
+                <span>Izohlar: <b>${iss.comment_count}</b></span>
+                <span>Manbalar: <b>${iss.source_count}</b></span>
+                <span>Hududlar: <b>${iss.region_count}</b></span>
+              </div>
+            </div>`;
+        }).join("");
+      } catch {}
+    }
+
     async function pollScanStatus() {
-      const resp = await fetch("/api/scan/status");
+      const [resp] = await Promise.all([fetch("/api/scan/status"), loadLiveMetrics()]);
       const st = await resp.json();
       if (st.running) {
-        setTimeout(pollScanStatus, 2500);
+        setTimeout(pollScanStatus, 2000);
       } else {
         scanBtn.disabled = false;
         scanSpinner.classList.add("hidden");
@@ -725,9 +825,10 @@
           const ins = r.inserted ?? 0;
           const dup = r.duplicates_skipped ?? 0;
           const analyzed = r.analyzed ?? r.analysis?.processed ?? 0;
-          scanNoticeText.textContent = `Skanerlash yakunlandi! Yangi: ${ins} ta, dublikat o'tkazib yuborildi: ${dup} ta, AI tahlil: ${analyzed} ta.`;
+          const saved = r.llm_calls_saved ?? 0;
+          scanNoticeText.textContent = `Skanerlash yakunlandi! Yangi: ${ins}, dublikat: ${dup}, AI tahlil: ${analyzed}, tejalgan LLM: ${saved}.`;
         }
-        await Promise.all([loadStats(), loadComments()]);
+        await Promise.all([loadStats(), loadComments(), loadLiveMetrics(), loadIssues()]);
       }
     }
 
@@ -771,7 +872,7 @@
     });
 
     // Initial load
-    Promise.all([loadStats(), loadComments()]);
+    Promise.all([loadStats(), loadComments(), loadLiveMetrics(), loadIssues()]);
   </script>
 </body>
 </html>

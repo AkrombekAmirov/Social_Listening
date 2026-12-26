@@ -5,7 +5,7 @@
     "name": "Kun.uz",
     "identifier": "https://kun.uz/news/rss",
     "region_hint": null,
-    "max_items": 10,
+    "max_items": 15,
     "interval_sec": 1800
   },
   {
@@ -14,7 +14,7 @@
     "name": "Gazeta.uz",
     "identifier": "https://www.gazeta.uz/uz/rss/",
     "region_hint": null,
-    "max_items": 10,
+    "max_items": 15,
     "interval_sec": 1800
   },
   {
@@ -23,7 +23,16 @@
     "name": "Daryo.uz",
     "identifier": "https://daryo.uz/rss",
     "region_hint": null,
-    "max_items": 10,
+    "max_items": 15,
+    "interval_sec": 1800
+  },
+  {
+    "enabled": true,
+    "source_type": "rss",
+    "name": "Uza.uz",
+    "identifier": "https://uza.uz/uz/rss",
+    "region_hint": null,
+    "max_items": 15,
     "interval_sec": 1800
   },
   {
@@ -32,43 +41,75 @@
     "name": "YouTube: O'zbekiston maktab va ta'lim",
     "identifier": "O'zbekiston maktab ta'lim vazirligi",
     "region_hint": null,
-    "max_items": 10,
+    "max_items": 15,
     "interval_sec": 3600
   },
   {
     "enabled": true,
     "source_type": "youtube",
-    "name": "YouTube: O'qituvchilar va darsliklar",
+    "name": "YouTube: O'qituvchilar maoshi va darsliklar",
     "identifier": "o'qituvchilar maoshi darsliklar O'zbekiston",
     "region_hint": null,
-    "max_items": 10,
+    "max_items": 15,
+    "interval_sec": 3600
+  },
+  {
+    "enabled": true,
+    "source_type": "youtube",
+    "name": "YouTube: OTM qabul va DTM imtihon",
+    "identifier": "OTM qabul imtihon DTM O'zbekiston",
+    "region_hint": null,
+    "max_items": 15,
     "interval_sec": 3600
   },
   {
     "enabled": true,
     "source_type": "telegram",
+    "entity_kind": "channel",
     "name": "@uzedu (Maktabgacha va maktab ta'limi)",
     "identifier": "uzedu",
     "region_hint": null,
-    "max_items": 10,
+    "max_items": 15,
     "interval_sec": 1800
   },
   {
     "enabled": true,
     "source_type": "telegram",
+    "entity_kind": "channel",
     "name": "@eduuz (Oliy ta'lim, fan va innovatsiyalar)",
     "identifier": "eduuz",
     "region_hint": null,
-    "max_items": 10,
+    "max_items": 15,
     "interval_sec": 1800
   },
   {
     "enabled": true,
     "source_type": "telegram",
+    "entity_kind": "channel",
     "name": "@xalq_talimi_info",
     "identifier": "xalq_talimi_info",
     "region_hint": null,
-    "max_items": 10,
+    "max_items": 15,
+    "interval_sec": 1800
+  },
+  {
+    "enabled": true,
+    "source_type": "telegram",
+    "entity_kind": "channel",
+    "name": "@uzbmb_rasmiy (Bilim va malakalarni baholash)",
+    "identifier": "uzbmb_rasmiy",
+    "region_hint": null,
+    "max_items": 15,
+    "interval_sec": 1800
+  },
+  {
+    "enabled": true,
+    "source_type": "telegram",
+    "entity_kind": "group",
+    "name": "@talim_uzb (Ochiq ta'lim muhokama guruhi)",
+    "identifier": "talim_uzb",
+    "region_hint": null,
+    "max_items": 15,
     "interval_sec": 1800
   }
 ]
